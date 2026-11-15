@@ -36,6 +36,10 @@ SALES_RANGE_DAYS = int(os.environ.get("SALES_RANGE_DAYS", "14"))
 SALES_HISTORY_START = os.environ.get("SALES_HISTORY_START_DATE", "2026-07-01")
 FORCE_SYNC = os.environ.get("FORCE_SYNC", "false").lower() == "true"
 
+# API 원본 응답을 먼저 파일로 보존한 뒤, 저장된 원본을 다시 읽어 가공한다.
+RAW_API_DIR = os.environ.get("RAW_API_DIR", "raw_sellmate")
+REUSE_RAW_ON_RETRY = os.environ.get("REUSE_RAW_ON_RETRY", "true").lower() == "true"
+
 SALES_SHEET = "매출데이터"
 STOCK_SHEET = "재고데이터"
 VELOCITY_SHEET = "판매속도"
@@ -43,9 +47,8 @@ SYNC_LOG_SHEET = "동기화로그"
 CHECKPOINT_SHEET = "동기화체크포인트"
 CODE_MAP_SHEET = "코드매핑"
 
-# 실행 중 Sellmate 응답에서 자동 수집되는 구형바코드 -> P코드 매핑
-CODE_ALIAS_MAP: Dict[str, str] = {}
-CODE_ALIAS_CONFLICTS = set()
+# 실행 중 사용할 구형바코드(88 등) -> 현재 P코드 매핑
+BARCODE_ALIAS_MAP: Dict[str, str] = {}
 
 SALES_HEADER = [
     "날짜",
@@ -213,6 +216,44 @@ def find_list_payload(payload: Any) -> List[Dict[str, Any]]:
                 return dict_items
 
     return []
+
+
+def _safe_filename(value: Any) -> str:
+    text = str(value)
+    return "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in text)
+
+
+def _raw_order_path(start_date: date, end_date: date, page: int) -> str:
+    folder = os.path.join(
+        RAW_API_DIR,
+        "order",
+        f"{start_date.isoformat()}_{end_date.isoformat()}",
+    )
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, f"page_{page:06d}.json")
+
+
+def save_raw_response(path: str, raw_body: bytes) -> None:
+    """HTTP 응답 body 바이트를 JSON 재직렬화/변경 없이 그대로 저장한다."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as fp:
+        fp.write(raw_body)
+    os.replace(tmp, path)
+
+
+def load_raw_json(path: str) -> Any:
+    with open(path, "r", encoding="utf-8") as fp:
+        return json.load(fp)
+
+
+def raw_file_status(path: str) -> str:
+    if not os.path.exists(path):
+        return "없음"
+    try:
+        return f"있음 ({os.path.getsize(path):,} bytes)"
+    except OSError:
+        return "있음"
 
 
 def get_last_page(payload: Any, item_count: int) -> int:
@@ -439,6 +480,137 @@ def get_store_list(session: requests.Session) -> Dict[str, Any]:
 
 
 # ============================================================
+# Barcode normalization
+# ============================================================
+
+def is_p_code(value: Any) -> bool:
+    s = str(value or "").strip()
+    return bool(s) and s.upper().startswith("P")
+
+
+def load_barcode_alias_map() -> Dict[str, str]:
+    """
+    Google Sheet의 코드매핑 / WMS재고에서
+    구형바코드(880...) -> 현재 P코드를 로드한다.
+    """
+    global BARCODE_ALIAS_MAP
+    result: Dict[str, str] = {}
+    sh = open_sheet()
+
+    # 1순위: 코드매핑 시트
+    try:
+        ws = sh.worksheet(CODE_MAP_SHEET)
+        vals = ws.get_all_values()
+        if vals:
+            hdr = [str(x).strip() for x in vals[0]]
+            if "구형바코드" in hdr and "P코드" in hdr:
+                oi = hdr.index("구형바코드")
+                pi = hdr.index("P코드")
+                for row in vals[1:]:
+                    if len(row) <= max(oi, pi):
+                        continue
+                    old = str(row[oi] or "").strip()
+                    p = str(row[pi] or "").strip()
+                    if old and p and is_p_code(p):
+                        result[old] = p
+    except gspread.WorksheetNotFound:
+        pass
+
+    # 2순위: WMS재고 [구형 바코드] -> [바코드]
+    try:
+        ws = sh.worksheet("WMS재고")
+        vals = ws.get_all_values()
+        if vals:
+            hdr = [str(x).strip() for x in vals[0]]
+            if "구형 바코드" in hdr and "바코드" in hdr:
+                oi = hdr.index("구형 바코드")
+                pi = hdr.index("바코드")
+                for row in vals[1:]:
+                    if len(row) <= max(oi, pi):
+                        continue
+                    old = str(row[oi] or "").strip()
+                    p = str(row[pi] or "").strip()
+                    if old and p and is_p_code(p) and old not in result:
+                        result[old] = p
+    except gspread.WorksheetNotFound:
+        pass
+
+    BARCODE_ALIAS_MAP = result
+    print(f"🧭 구형바코드 → P코드 매핑 {len(result):,}건 로드")
+    return result
+
+
+def normalize_barcode(value: Any) -> str:
+    """
+    이미 P코드면 그대로 사용.
+    구형바코드면 코드매핑/WMS재고의 P코드로 변환.
+    """
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    if is_p_code(s):
+        return s
+    return BARCODE_ALIAS_MAP.get(s, s)
+
+
+def normalize_recent_sales_barcodes(
+    ws: gspread.Worksheet,
+    days: int = 14,
+) -> int:
+    """
+    기존 매출데이터 최근 N일의 C열 바코드만 안전하게 P코드로 보정한다.
+    전체 행 삭제/재작성은 하지 않는다.
+    """
+    if not BARCODE_ALIAS_MAP:
+        print("ℹ️ 코드매핑이 없어 최근 매출 바코드 보정을 건너뜁니다.")
+        return 0
+
+    values = ws.get_all_values()
+    if len(values) <= 1:
+        return 0
+
+    header = [str(x).strip() for x in values[0]]
+    if "날짜" not in header or "바코드" not in header:
+        print("⚠️ 매출데이터에 날짜/바코드 헤더가 없어 최근 보정을 건너뜁니다.")
+        return 0
+
+    di = header.index("날짜")
+    bi = header.index("바코드")
+    today = get_today()
+    start = today - timedelta(days=max(1, days) - 1)
+
+    cells = []
+    changed = 0
+
+    for sheet_row, row in enumerate(values[1:], start=2):
+        if len(row) <= max(di, bi):
+            continue
+
+        d = parse_date(row[di])
+        if not d or d < start or d > today:
+            continue
+
+        old = str(row[bi] or "").strip()
+        new = normalize_barcode(old)
+        if not old or new == old:
+            continue
+
+        cells.append(gspread.Cell(sheet_row, bi + 1, new))
+        changed += 1
+
+    if not cells:
+        print(f"✅ 최근 {days}일 매출 바코드 보정 대상 없음")
+        return 0
+
+    # 한 번에 너무 많은 셀을 보내지 않도록 분할
+    for i in range(0, len(cells), 5000):
+        ws.update_cells(cells[i:i+5000], value_input_option="RAW")
+
+    print(f"🔄 최근 {days}일 매출 88/구형코드 → P코드 {changed:,}행 보정 완료")
+    return changed
+
+
+# ============================================================
 # Stock
 # ============================================================
 
@@ -453,15 +625,12 @@ def convert_stock_items(payload: Any, idx_to_store: Dict[str, str]) -> List[List
         warehouse = as_dict(item.get("warehouse"))
         warehouse_store = as_dict(warehouse.get("store"))
 
-        # P코드를 최우선 사용. P코드가 없을 때만 기존 88 바코드 fallback.
-        barcode = find_product_code(item)
-        if not barcode:
-            barcode = first_nonempty(
-                barcode_obj.get("code"),
-                barcode_obj.get("code1"),
-                item.get("barcode"),
-                item.get("code1"),
-            )
+        barcode = first_nonempty(
+            barcode_obj.get("code"),
+            barcode_obj.get("code1"),
+            item.get("barcode"),
+            item.get("code1"),
+        )
         if not barcode:
             continue
 
@@ -659,119 +828,118 @@ def walk_dicts(value: Any) -> Iterable[Dict[str, Any]]:
 
 
 def looks_like_product_item(item: Dict[str, Any]) -> bool:
-    """
-    Sellmate 주문 JSON에서 실제 판매 상품 line을 판별한다.
+    """주어진 dict 자체가 상품 line인지 판별한다.
 
-    실제 응답은 product/variantInfo/productClass 같은 중첩 객체를
-    사용하는 경우가 있으므로 1-depth가 아니라 해당 dict 내부 전체를
-    재귀적으로 검사한다.
+    부모 주문에 상품이 중첩되어 있다는 이유만으로 부모를 상품으로 오인하지 않는다.
     """
-    barcode_keys = (
-        "barcode", "barcode1", "barcode2", "barcode3", "barcodeNo",
-        "barcode_number", "productBarcode", "product_barcode",
-        "code1", "code2", "code3", "globalBarcode", "global_barcode",
-        "sku", "itemCode", "item_code", "variantCode", "variant_code",
-    )
+    if not isinstance(item, dict):
+        return False
+
     qty_keys = (
         "qty", "quantity", "sales_qty", "salesQty", "salesQuantity",
         "saleQty", "sale_qty", "orderQty", "order_qty", "sellQty",
-        "sell_qty", "count", "ea", "amount", "unitQuantity",
-        "unit_quantity", "number",
+        "sell_qty", "count", "ea", "unitQuantity", "unit_quantity",
+    )
+    direct_barcode_keys = (
+        "barcode", "barcode1", "barcode2", "barcode3", "barcodeNo",
+        "barcode_number", "productBarcode", "product_barcode",
+        "globalBarcode", "global_barcode", "sku", "itemCode", "item_code",
+        "variantCode", "variant_code", "code1", "code2", "code3",
     )
     name_keys = (
-        "product_name", "productName", "name", "itemName", "item_name",
+        "product_name", "productName", "itemName", "item_name",
         "goodsName", "goods_name", "productClassName", "product_class_name",
     )
 
-    for obj in walk_dicts(item):
-        barcode = find_first_value(obj, barcode_keys)
-        qty = find_first_value(obj, qty_keys)
-        name = find_first_value(obj, name_keys)
-        if barcode and (qty or name):
-            return True
-        if name and qty:
-            return True
+    has_qty = any(scalar_value(item.get(k)) for k in qty_keys)
+    has_direct_barcode = any(scalar_value(item.get(k)) for k in direct_barcode_keys)
+    has_name = any(scalar_value(item.get(k)) for k in name_keys)
+
+    variant_info = as_dict(item.get("variantInfo"))
+    variant = as_dict(item.get("variant"))
+    product = as_dict(item.get("product"))
+    product_class = as_dict(variant_info.get("productClass"))
+
+    has_nested_barcode = bool(
+        scalar_value(as_dict(variant_info.get("barcode")).get("code"))
+        or scalar_value(as_dict(variant.get("barcode")).get("code"))
+        or scalar_value(variant_info.get("barcode"))
+        or scalar_value(variant.get("barcode"))
+    )
+    has_nested_name = bool(scalar_value(product_class.get("name"))) or bool(
+        scalar_value(product.get("name"))
+    )
+
+    # 상품 line은 수량 + (바코드 또는 상품명/variantInfo) 조합을 우선 인정한다.
+    if has_qty and (has_direct_barcode or has_nested_barcode or has_name or has_nested_name):
+        return True
+
+    # 수량이 특이한 응답이어도 명백한 variantInfo 상품 객체면 인정한다.
+    if variant_info and (has_direct_barcode or has_nested_barcode or has_nested_name):
+        return True
 
     return False
 
-def extract_product_items(order: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """
-    주문 JSON 내부에서 실제 상품 항목들을 추출한다.
 
-    Sellmate 응답 구조가 버전/계정에 따라 조금 달라도
-    가능한 한 모두 대응한다.
-    """
+def extract_product_items(order: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """주문 JSON에서 실제 상품 line dict만 추출한다."""
     candidates: List[Dict[str, Any]] = []
     seen_ids = set()
 
-    # Sellmate External API 실제 주문 응답은 상품 라인을
-    # order.ordered_unit 배열에 넣어 내려준다.
-    # 이 키를 최우선으로 처리해야 주문 전체 JSON을 상품으로
-    # 오인하거나 다른 중첩 배열을 잘못 선택하는 문제가 없다.
     preferred_keys = (
-        "ordered_unit",
-        "ordered_units",
-        "orderedUnit",
-        "orderedUnits",
-        "items",
-        "order_items",
-        "orderItems",
-        "order_details",
-        "orderDetails",
-        "details",
-        "products",
-        "orderProducts",
-        "order_products",
-        "productItems",
-        "product_items",
-        "goods",
-        "goodsItems",
-        "lines",
-        "lineItems",
+        "items", "order_items", "orderItems", "order_details", "orderDetails",
+        "details", "products", "orderProducts", "order_products",
+        "productItems", "product_items", "goods", "goodsItems", "lines",
+        "lineItems", "salesItems", "sales_items", "saleItems", "sale_items",
     )
 
     def add_candidate(item: Any) -> None:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or not looks_like_product_item(item):
             return
-
-        if not looks_like_product_item(item):
-            return
-
         identity = id(item)
+        if identity not in seen_ids:
+            seen_ids.add(identity)
+            candidates.append(item)
 
-        if identity in seen_ids:
+    def scan(value: Any, depth: int = 0) -> None:
+        if depth > 8:
             return
-
-        seen_ids.add(identity)
-        candidates.append(item)
-
-    # 1차: 명시적인 상품 배열부터 찾는다.
-    for key in preferred_keys:
-        value = order.get(key)
-
         if isinstance(value, list):
-            for item in value:
-                # Sellmate External API의 실제 상품 line
-                # ordered_unit은 여기서 바로 상품 후보로 사용한다.
-                if key in ("ordered_unit", "ordered_units", "orderedUnit", "orderedUnits") and isinstance(item, dict):
-                    if item not in candidates:
-                        candidates.append(item)
-                else:
-                    add_candidate(item)
-
+            for x in value:
+                if isinstance(x, dict):
+                    add_candidate(x)
+                    # 상품 line 내부에 variantInfo 등이 더 있을 수 있으나
+                    # 부모 주문을 후보로 만들지 않기 위해 dict 자체만 검사한다.
         elif isinstance(value, dict):
-            # 상품이 한 단계 더 들어있는 경우
-            for child in walk_dicts(value):
-                add_candidate(child)
+            for key, child in value.items():
+                if key in preferred_keys or key in ("data", "result", "payload"):
+                    scan(child, depth + 1)
+                elif isinstance(child, dict) and key in (
+                    "order", "detail", "orderDetail", "sale", "sales",
+                ):
+                    scan(child, depth + 1)
 
-    # 2차: 전체 JSON 재귀 탐색
+    # 명시적인 상품 배열을 먼저 탐색
+    for key in preferred_keys:
+        if key in order:
+            scan(order.get(key), 0)
+
+    # 전체 JSON에서 '상품 배열'을 재귀적으로 찾는다.
     if not candidates:
-        for item in walk_dicts(order):
-            add_candidate(item)
-
-    # 3차: 주문 자체가 상품 1건인 구조
-    if not candidates and looks_like_product_item(order):
-        candidates.append(order)
+        def recursive_lists(value: Any, depth: int = 0) -> None:
+            if depth > 10:
+                return
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    if isinstance(child, list):
+                        # 배열 원소 자체가 상품 line인지 확인
+                        for x in child:
+                            add_candidate(x)
+                        # 중첩 배열도 계속 탐색
+                        recursive_lists(child, depth + 1)
+                    elif isinstance(child, dict):
+                        recursive_lists(child, depth + 1)
+        recursive_lists(order)
 
     return candidates
 
@@ -786,147 +954,15 @@ def extract_order_items(order: Dict[str, Any]) -> Iterable[Dict[str, Any]]:
         yield order
 
 def find_recursive_scalar(data: Any, keys: Iterable[str]) -> str:
-    """중첩 JSON 전체에서 후보 키 우선순서를 지켜 첫 유효값을 찾는다."""
-    keylist = list(keys)
-    for key in keylist:
-        for obj in walk_dicts(data):
+    """중첩 JSON 전체에서 후보 키의 첫 유효값을 찾는다."""
+    keyset = set(keys)
+    for obj in walk_dicts(data):
+        for key in keyset:
             if key in obj:
                 value = scalar_value(obj.get(key))
                 if value:
                     return value
     return ""
-
-
-def is_p_code(value: Any) -> bool:
-    text = str(value or "").strip()
-    return bool(text) and text.upper().startswith("P")
-
-
-def _scalar_codes(value: Any) -> List[str]:
-    """코드 필드가 문자열/숫자/dict 어느 형태든 실제 코드값들을 뽑는다."""
-    out: List[str] = []
-
-    def add(v: Any) -> None:
-        if isinstance(v, (str, int, float)):
-            s = str(v).strip()
-            if s and s not in out:
-                out.append(s)
-
-    if isinstance(value, dict):
-        for key in (
-            "code", "code1", "code2", "code3", "code4", "code5",
-            "itemCode", "item_code", "variantCode", "variant_code",
-            "sku", "productCode", "product_code",
-        ):
-            add(value.get(key))
-    else:
-        add(value)
-
-    return out
-
-
-def register_code_alias(old_code: str, p_code: str) -> None:
-    """
-    88/구형바코드 -> P코드 매핑 저장.
-    같은 구형코드가 서로 다른 P코드와 연결되면 안전을 위해 충돌 처리한다.
-    """
-    old_code = str(old_code or "").strip()
-    p_code = str(p_code or "").strip()
-
-    if not old_code or not p_code or old_code == p_code:
-        return
-    if is_p_code(old_code) or not is_p_code(p_code):
-        return
-    if old_code in CODE_ALIAS_CONFLICTS:
-        return
-
-    existing = CODE_ALIAS_MAP.get(old_code)
-    if existing and existing != p_code:
-        CODE_ALIAS_MAP.pop(old_code, None)
-        CODE_ALIAS_CONFLICTS.add(old_code)
-        print(f"⚠️ 코드매핑 충돌 제외: {old_code} -> {existing} / {p_code}")
-        return
-
-    CODE_ALIAS_MAP[old_code] = p_code
-
-
-def collect_product_codes(data: Any) -> Tuple[str, List[str]]:
-    """
-    Sellmate 상품 line 하나에서
-    현재 P코드와 함께 존재하는 기존 barcode/code1 값들을 동시에 수집한다.
-    """
-    p_code = ""
-
-    # P코드는 상품/variant 코드 계열을 우선
-    p_keys = (
-        "itemCode", "item_code",
-        "variantCode", "variant_code",
-        "sku",
-        "productCode", "product_code",
-        "goodsCode", "goods_code",
-    )
-
-    for key in p_keys:
-        if p_code:
-            break
-        for obj in walk_dicts(data):
-            if key in obj:
-                for value in _scalar_codes(obj.get(key)):
-                    if is_p_code(value):
-                        p_code = value
-                        break
-            if p_code:
-                break
-
-    # 일반 code 필드에 P코드가 있는 응답 보조
-    if not p_code:
-        for obj in walk_dicts(data):
-            for key in ("code", "code0", "code4", "code5"):
-                if key in obj:
-                    for value in _scalar_codes(obj.get(key)):
-                        if is_p_code(value):
-                            p_code = value
-                            break
-                if p_code:
-                    break
-            if p_code:
-                break
-
-    legacy_codes: List[str] = []
-    legacy_keys = (
-        "barcode", "barcode1", "barcode2", "barcode3", "barcodeNo",
-        "barcode_number", "productBarcode", "product_barcode",
-        "code1", "code2", "code3",
-        "globalBarcode", "global_barcode",
-    )
-
-    for obj in walk_dicts(data):
-        for key in legacy_keys:
-            if key not in obj:
-                continue
-            for value in _scalar_codes(obj.get(key)):
-                if value and not is_p_code(value) and value not in legacy_codes:
-                    legacy_codes.append(value)
-
-    if p_code:
-        for old in legacy_codes:
-            register_code_alias(old, p_code)
-
-    return p_code, legacy_codes
-
-
-def find_product_code(data: Any) -> str:
-    """
-    최종 상품코드:
-    1) P코드 최우선
-    2) P코드가 없을 때만 기존 barcode/code1 fallback
-
-    동시에 같은 상품 line 안의 88코드 <-> P코드 대응을 CODE_ALIAS_MAP에 수집한다.
-    """
-    p_code, legacy_codes = collect_product_codes(data)
-    if p_code:
-        return p_code
-    return legacy_codes[0] if legacy_codes else ""
 
 
 def find_recursive_date(data: Any) -> str:
@@ -945,332 +981,353 @@ def find_recursive_date(data: Any) -> str:
     return ""
 
 
-def order_to_sales(order: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """
-    Sellmate order 1건을 매출데이터 행으로 변환한다.
 
-    다양한 API 응답 필드명을 지원하며,
-    주문 안에 여러 상품이 있으면 상품별로 행을 생성한다.
-    """
+# ============================================================
+# Order detail fallback
+# ============================================================
+_ORDER_DETAIL_CACHE: Dict[str, Any] = {}
 
-    # --------------------------------------------------------
-    # 주문일시
-    # --------------------------------------------------------
-    order_datetime = first_nonempty(
-        scalar_value(order.get("datetime")),
-        scalar_value(order.get("order_datetime")),
-        scalar_value(order.get("orderDateTime")),
-        scalar_value(order.get("ordered_at")),
-        scalar_value(order.get("orderedAt")),
-        scalar_value(order.get("created_at")),
-        scalar_value(order.get("createdAt")),
-        scalar_value(order.get("date")),
-        scalar_value(order.get("order_date")),
-        scalar_value(order.get("orderDate")),
-        scalar_value(as_dict(order.get("transaction")).get("datetime")),
-        scalar_value(as_dict(order.get("transaction")).get("date")),
-        scalar_value(as_dict(order.get("transaction")).get("created_at")),
+
+def _extract_receipt_number(order: Dict[str, Any]) -> str:
+    """
+    영수증번호만 추출한다.
+
+    중요:
+    scalar_value()는 dict에 idx가 있으면 idx를 반환하지만,
+    영수증번호 추출에서는 idx를 절대로 영수증번호로 취급하면 안 된다.
+    이전 코드가 receipt 객체의 idx(예: 350900)를 receipt_number로 오인해
+    /order/350900을 호출했고 Sellmate가 404를 반환했다.
+    """
+    direct_keys = (
+        "receipt_number", "receiptNumber", "receipt_no", "receiptNo",
+        "receipt_num", "receiptNum", "receipt_number_text",
+        "order_number", "orderNumber", "order_no", "orderNo",
     )
 
-    # 중첩된 주문 객체가 있는 경우
-    if not order_datetime:
-        nested_order = as_dict(order.get("order"))
+    # 1) 명시적인 영수증/주문번호 필드 우선
+    for obj in walk_dicts(order):
+        for key in direct_keys:
+            if key in obj:
+                value = obj.get(key)
+                if isinstance(value, (str, int, float)) and str(value).strip():
+                    return str(value).strip()
+                if isinstance(value, dict):
+                    # receipt/order 객체 내부에서 번호로 쓰이는 필드만 허용
+                    for subkey in (
+                        "number", "no", "receipt_number", "receiptNumber",
+                        "order_number", "orderNumber", "value", "code",
+                    ):
+                        sub = value.get(subkey)
+                        if isinstance(sub, (str, int, float)) and str(sub).strip():
+                            return str(sub).strip()
 
-        order_datetime = first_nonempty(
-            scalar_value(nested_order.get("datetime")),
-            scalar_value(nested_order.get("order_datetime")),
-            scalar_value(nested_order.get("orderDateTime")),
-            scalar_value(nested_order.get("created_at")),
-            scalar_value(nested_order.get("createdAt")),
-            scalar_value(nested_order.get("date")),
-            scalar_value(nested_order.get("order_date")),
-            scalar_value(nested_order.get("orderDate")),
-        )
+    # 2) receipt 객체 자체가 별도 객체로 내려오는 경우
+    #    여기서는 idx/id를 사용하지 않는다.
+    for obj in walk_dicts(order):
+        for container_key in ("receipt", "receiptInfo", "receipt_info", "receiptData"):
+            container = obj.get(container_key)
+            if isinstance(container, dict):
+                for key in (
+                    "number", "no", "receipt_number", "receiptNumber",
+                    "order_number", "orderNumber", "value", "code",
+                ):
+                    value = container.get(key)
+                    if isinstance(value, (str, int, float)) and str(value).strip():
+                        return str(value).strip()
 
+    return ""
+
+
+def _extract_detail_id_candidates(order: Dict[str, Any]) -> List[str]:
+    """상세 API path에는 문서상 실제 영수증번호(receipt.number)만 사용한다."""
+    receipt = _extract_receipt_number(order)
+    return [receipt] if receipt else []
+
+def _debug_receipt_candidates(order: Dict[str, Any]) -> str:
+    """실제 응답에서 영수증 관련 필드명을 확인하기 위한 안전한 진단 문자열."""
+    names = []
+    for obj in walk_dicts(order):
+        for key, value in obj.items():
+            key_l = str(key).lower()
+            if any(token in key_l for token in ("receipt", "order_number", "ordernumber")):
+                if isinstance(value, dict):
+                    subkeys = ",".join(str(k) for k in value.keys())
+                    names.append(f"{key}={{ {subkeys} }}")
+                else:
+                    names.append(f"{key}={str(value)[:80]}")
+    return " | ".join(names[:20]) if names else "없음"
+
+
+def _unwrap_order_detail(payload: Any) -> Dict[str, Any]:
+    """상세 API의 data/order/detail 중 실제 주문 객체를 찾아 반환."""
+    if isinstance(payload, dict):
+        # detail 응답은 data가 객체인 경우가 일반적이다.
+        for key in ("data", "order", "detail", "result"):
+            value = payload.get(key)
+            if isinstance(value, dict):
+                # 상품 배열을 가진 객체를 우선
+                if any(k in value for k in (
+                    "items", "orderItems", "order_items", "orderDetails",
+                    "order_details", "details", "products", "lines", "lineItems",
+                )):
+                    return value
+        return payload
+    return {}
+
+
+def get_order_detail(
+    session: requests.Session,
+    receipt_number: str,
+) -> Dict[str, Any]:
+    """영수증 번호로 판매 상세를 조회한다. 동일 영수증은 실행 중 캐시한다."""
+    receipt_number = str(receipt_number or "").strip()
+    if not receipt_number:
+        return {}
+    if receipt_number in _ORDER_DETAIL_CACHE:
+        cached = _ORDER_DETAIL_CACHE[receipt_number]
+        return cached if isinstance(cached, dict) else {}
+
+    url = f"{EXTERNAL_BASE_URL}/external/{SELLMATE_DOMAIN}/order/{receipt_number}"
+    last_error = ""
+    for attempt in range(1, API_RETRY_COUNT + 1):
+        try:
+            res = session.get(url, timeout=60)
+            if res.status_code == 200:
+                detail = _unwrap_order_detail(res.json())
+                _ORDER_DETAIL_CACHE[receipt_number] = detail
+                return detail
+            last_error = f"{res.status_code} {res.text[:300]}"
+            if res.status_code in (400, 401, 403, 404):
+                break
+        except (requests.RequestException, ValueError) as exc:
+            last_error = str(exc)
+        if attempt < API_RETRY_COUNT:
+            time.sleep(attempt * 1.5)
+
+    print(f"  ⚠️ 상세 조회 실패 receipt={receipt_number}: {last_error}")
+    _ORDER_DETAIL_CACHE[receipt_number] = {}
+    return {}
+
+
+def _merge_order_with_detail(order: Dict[str, Any], detail: Dict[str, Any]) -> Dict[str, Any]:
+    """목록 헤더와 상세 데이터를 합친다. 상세 데이터가 상품정보를 포함하면 그대로 보존."""
+    if not detail:
+        return order
+    merged = dict(order)
+    for key, value in detail.items():
+        if key not in merged or not merged.get(key):
+            merged[key] = value
+    # 상세에 store/transaction 등이 있으면 목록 값을 우선하되 상세도 별도 키로 보존
+    merged.setdefault("_detail", detail)
+    return merged
+
+
+def _pick_sellmate_barcode(barcode_obj: Dict[str, Any]) -> str:
+    """
+    Sellmate barcode 객체에서 현재 상품코드를 선택한다.
+
+    중요:
+    이전 버전은 숫자형 EAN(880...)을 우선 선택해서
+    Sellmate에서 P코드로 변경했어도 매출데이터에는 88코드가 저장됐다.
+
+    새 우선순위:
+      1) P코드(PHEKR...)
+      2) 코드매핑/WMS재고에서 P코드로 변환 가능한 구형코드
+      3) 정말 P코드가 없을 때만 기존 숫자 바코드 fallback
+    """
+    values = []
+    for key in ("code", "code1", "code2", "code3", "barcode"):
+        value = scalar_value(barcode_obj.get(key)).strip()
+        if value and value not in values:
+            values.append(value)
+
+    # 1순위: Sellmate 응답 자체의 P코드
+    for value in values:
+        if is_p_code(value):
+            return value
+
+    # 2순위: 구형바코드 -> P코드 매핑
+    for value in values:
+        mapped = BARCODE_ALIAS_MAP.get(value)
+        if mapped:
+            return mapped
+
+    # 3순위: 숫자형 바코드 fallback
+    for value in values:
+        compact = value.replace(" ", "").replace("-", "")
+        if compact.isdigit() and 8 <= len(compact) <= 14:
+            return compact
+
+    return values[0] if values else ""
+
+
+def _sellmate_line_payload(line: Dict[str, Any]) -> Dict[str, Any]:
+    """ordered_unit / returned_unit을 동일한 상품 line 구조로 정규화한다."""
+    nested_ordered = as_dict(line.get("ordered_unit"))
+    base = nested_ordered if nested_ordered else line
+    sales_unit = as_dict(base.get("sales_unit"))
+    product_class = as_dict(sales_unit.get("product_class")) or as_dict(sales_unit.get("productClass"))
+    barcode_obj = as_dict(sales_unit.get("barcode"))
+
+    qty_raw = line.get("qty")
+    if qty_raw in (None, ""):
+        qty_raw = base.get("qty")
+    try:
+        qty = int(float(qty_raw or 0))
+    except (TypeError, ValueError):
+        qty = 0
+
+    option_names = sales_unit.get("option_names")
+    option_from_map = ""
+    if isinstance(option_names, dict):
+        option_from_map = first_nonempty(*option_names.values())
+
+    return {
+        "qty": qty,
+        "barcode": _pick_sellmate_barcode(barcode_obj),
+        "name": first_nonempty(
+            product_class.get("name"),
+            sales_unit.get("product_name"),
+            base.get("product_name"),
+        ),
+        "option": first_nonempty(
+            sales_unit.get("origin_option_name"),
+            sales_unit.get("option_name"),
+            option_from_map,
+        ),
+        # 반품 row는 returned_unit 자체 idx를 쓰고, 판매 row는 ordered_unit idx를 쓴다.
+        "item_idx": first_nonempty(line.get("idx"), base.get("idx")),
+    }
+
+
+def order_to_sales(order: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Sellmate External /order 실제 스키마를 매출데이터 행으로 변환한다.
+
+    핵심 실제 경로:
+      transaction.datetime
+      store.name
+      receipt.number
+      ordered_unit[].sales_unit.product_class.name
+      ordered_unit[].sales_unit.origin_option_name
+      ordered_unit[].sales_unit.barcode.code1/code2
+      returned_unit[].ordered_unit.sales_unit... (반품)
+    """
+    transaction = as_dict(order.get("transaction"))
+    order_datetime = first_nonempty(
+        transaction.get("datetime"),
+        order.get("datetime"),
+        order.get("order_datetime"),
+        transaction.get("created_at"),
+        order.get("created_at"),
+    )
     order_date = parse_date(order_datetime)
-
     if not order_date:
         order_datetime = find_recursive_date(order)
         order_date = parse_date(order_datetime)
-
     if not order_date:
-        print("  ⚠️ 주문일시 필드를 찾지 못해 주문 1건을 건너뜁니다.")
         return []
 
-    # --------------------------------------------------------
-    # 매장
-    # --------------------------------------------------------
-    order_store = as_dict(order.get("store"))
-    terminal_obj = as_dict(order.get("terminal"))
-    terminal_store = as_dict(terminal_obj.get("store"))
+    store = as_dict(order.get("store"))
+    terminal_store = as_dict(as_dict(order.get("terminal")).get("store"))
+    store_name = norm(first_nonempty(
+        store.get("name"),
+        terminal_store.get("name"),
+        order.get("store_name"),
+        order.get("storeName"),
+    ))
 
-    store_name = first_nonempty(
-        scalar_value(order.get("store_name")),
-        scalar_value(order.get("storeName")),
-        scalar_value(order.get("store_name_ko")),
-        scalar_value(order.get("storeNameKo")),
-        scalar_value(order_store.get("name")),
-        scalar_value(order_store.get("store_name")),
-        scalar_value(order_store.get("storeName")),
-        scalar_value(terminal_store.get("name")),
-        scalar_value(terminal_store.get("store_name")),
-        scalar_value(terminal_store.get("storeName")),
-        scalar_value(terminal_obj.get("store_name")),
-        scalar_value(terminal_obj.get("storeName")),
-        scalar_value(order.get("shop_name")),
-        scalar_value(order.get("shopName")),
-    )
-
-    # 중첩된 매장 정보 탐색
-    if not store_name:
-        for obj in walk_dicts(order):
-            possible = first_nonempty(
-                scalar_value(obj.get("store_name")),
-                scalar_value(obj.get("storeName")),
-                scalar_value(obj.get("shop_name")),
-                scalar_value(obj.get("shopName")),
-            )
-
-            if possible:
-                store_name = possible
-                break
-
-    if not store_name:
-        store_name = norm(find_recursive_scalar(order, ("storeName", "store_name", "shopName", "shop_name")))
-    store_name = norm(store_name)
-
-    # --------------------------------------------------------
-    # 영수증 번호
-    # --------------------------------------------------------
+    # 중요: receipt 객체의 idx는 영수증번호가 아니다. number만 사용한다.
     receipt_obj = as_dict(order.get("receipt"))
     receipt = first_nonempty(
-        scalar_value(order.get("receipt_number")),
-        scalar_value(order.get("receiptNumber")),
-        scalar_value(order.get("receipt_no")),
-        scalar_value(order.get("receiptNo")),
-        scalar_value(receipt_obj.get("number")),
-        scalar_value(receipt_obj.get("receipt_number")),
-        scalar_value(receipt_obj.get("receiptNumber")),
+        receipt_obj.get("number"),
+        order.get("receipt_number"),
+        order.get("receiptNumber"),
     )
 
-    # --------------------------------------------------------
-    # 주문번호
-    # --------------------------------------------------------
+    # 내부 주문 식별자는 별도 '주문번호'로 유지한다. 상세 API path에는 절대 사용하지 않는다.
     order_number = first_nonempty(
-        scalar_value(order.get("order_number")),
-        scalar_value(order.get("orderNumber")),
-        scalar_value(order.get("order_no")),
-        scalar_value(order.get("orderNo")),
-        scalar_value(order.get("origin_order_number")),
-        scalar_value(order.get("originOrderNumber")),
-        scalar_value(order.get("orderId")),
-        scalar_value(order.get("order_id")),
-        scalar_value(order.get("idx")),
-        scalar_value(order.get("id")),
+        order.get("order_number"),
+        order.get("orderNumber"),
+        order.get("origin_order_number"),
+        order.get("originOrderNumber"),
+        order.get("idx"),
     )
 
-    # --------------------------------------------------------
-    # 주문 상태 / 판매구분
-    # --------------------------------------------------------
-    order_type_raw = norm(first_nonempty(
-        scalar_value(order.get("order_type")),
-        scalar_value(order.get("orderType")),
-        scalar_value(order.get("type")),
-        scalar_value(order.get("status")),
-        scalar_value(order.get("order_status")),
-        scalar_value(order.get("orderStatus")),
-    ))
+    order_type = norm(order.get("type")).lower()
+    order_status = norm(order.get("status")).lower()
+    # 실제 raw에는 반품 주문이 type=return으로 명확히 내려온다.
+    # 원판매도 반품 처리 후 status=cancel이 될 수 있으므로 status=cancel만으로 반품 처리하지 않는다.
+    is_return_order = order_type in ("return", "refund", "반품", "환불")
+    if not order_type:
+        is_return_order = any(x in order_status for x in ("return", "refund", "반품", "환불"))
 
-    order_status_raw = norm(first_nonempty(
-        scalar_value(order.get("status")),
-        scalar_value(order.get("order_status")),
-        scalar_value(order.get("orderStatus")),
-        scalar_value(order.get("payment_status")),
-        scalar_value(order.get("paymentStatus")),
-    ))
+    ordered_lines = order.get("ordered_unit") if isinstance(order.get("ordered_unit"), list) else []
+    returned_lines = order.get("returned_unit") if isinstance(order.get("returned_unit"), list) else []
 
-    combined_type = (
-        f"{order_type_raw} {order_status_raw}"
-    ).lower()
+    # Sellmate 실제 구조를 최우선 사용한다.
+    if is_return_order:
+        raw_lines = returned_lines or ordered_lines
+    else:
+        raw_lines = ordered_lines
 
-    is_return_order = any(
-        word in combined_type
-        for word in (
-            "반품",
-            "환불",
-            "취소",
-            "return",
-            "refund",
-            "cancel",
-        )
-    )
-
-    if not receipt:
-        receipt = find_recursive_scalar(order, ("receiptNumber", "receipt_number", "receiptNo", "receipt_no", "receipt"))
-
-    if not order_number:
-        order_number = find_recursive_scalar(order, ("orderNumber", "order_number", "orderNo", "order_no", "orderId", "order_id", "idx", "id"))
-
-    # --------------------------------------------------------
-    # 상품 목록
-    # --------------------------------------------------------
-    items = list(extract_order_items(order))
-
-    if not items:
-        return []
+    # 혹시 다른 응답 변형이 들어올 때만 기존 범용 탐색기를 보조로 사용한다.
+    if not raw_lines:
+        raw_lines = list(extract_order_items(order))
 
     sales: List[Dict[str, Any]] = []
-
-    for item_pos, item in enumerate(items, start=1):
-
-        # ----------------------------------------------------
-        # 상품코드
-        # ----------------------------------------------------
-        # 셀메이트의 신규 P코드를 최우선으로 사용하고,
-        # P코드가 없는 상품만 기존 88 바코드를 fallback으로 사용한다.
-        barcode = find_product_code(item)
-
-        if not barcode:
+    for pos, raw_line in enumerate(raw_lines, start=1):
+        if not isinstance(raw_line, dict):
             continue
 
-        # ----------------------------------------------------
-        # 수량
-        # ----------------------------------------------------
-        qty_raw = find_recursive_scalar(
-            item,
-            (
-                "qty", "quantity", "sales_qty", "salesQty", "salesQuantity",
-                "saleQty", "sale_qty", "orderQty", "order_qty", "sellQty",
-                "sell_qty", "count", "ea", "amount", "unitQuantity",
-                "unit_quantity", "number",
-            ),
-        )
+        # 실제 Sellmate ordered_unit/returned_unit 구조
+        if "sales_unit" in raw_line or "ordered_unit" in raw_line:
+            line = _sellmate_line_payload(raw_line)
+        else:
+            # 범용 fallback
+            qty_text = find_recursive_scalar(raw_line, ("qty", "quantity", "sales_qty", "salesQty"))
+            try:
+                qty = int(float(qty_text or 0))
+            except (TypeError, ValueError):
+                qty = 0
+            barcode = normalize_barcode(
+                find_recursive_scalar(
+                    raw_line,
+                    ("itemCode", "item_code", "variantCode", "variant_code",
+                     "sku", "productCode", "product_code",
+                     "code1", "code2", "barcode", "barcode1", "barcode2")
+                )
+            )
+            line = {
+                "qty": qty,
+                "barcode": barcode,
+                "name": find_recursive_scalar(raw_line, ("product_name", "productName", "product_class_name", "name")),
+                "option": find_recursive_scalar(raw_line, ("origin_option_name", "option_name", "optionName")),
+                "item_idx": first_nonempty(raw_line.get("idx"), pos),
+            }
 
-        try:
-            qty = int(float(qty_raw or 0))
-        except (ValueError, TypeError):
-            qty = 0
-
+        qty = int(line.get("qty") or 0)
         if qty == 0:
             continue
 
-        # ----------------------------------------------------
-        # 상품명
-        # ----------------------------------------------------
-        name = find_recursive_scalar(
-            item,
-            (
-                "product_name", "productName", "itemName", "item_name",
-                "goodsName", "goods_name", "productClassName",
-                "product_class_name", "name",
-            ),
-        )
-
-        # ----------------------------------------------------
-        # 옵션명
-        # ----------------------------------------------------
-        option = find_recursive_scalar(
-            item,
-            (
-                "option_name", "optionName", "option",
-                "variant_option_name", "variantOptionName",
-            ),
-        )
-
-        # ----------------------------------------------------
-        # 상품별 판매구분
-        # ----------------------------------------------------
-        item_type_raw = norm(first_nonempty(
-            scalar_value(item.get("order_type")),
-            scalar_value(item.get("orderType")),
-            scalar_value(item.get("type")),
-            scalar_value(item.get("status")),
-            scalar_value(item.get("order_status")),
-            scalar_value(item.get("orderStatus")),
-            scalar_value(item.get("sale_type")),
-            scalar_value(item.get("saleType")),
-        ))
-
-        item_combined_type = (
-            f"{combined_type} {item_type_raw}"
-        ).lower()
-
-        is_return = is_return_order or any(
-            word in item_combined_type
-            for word in (
-                "반품",
-                "환불",
-                "취소",
-                "return",
-                "refund",
-                "cancel",
-            )
-        )
-
-        # 수량이 API에서 음수로 내려오는 경우
-        # 판매구분은 판매/반품으로 정규화하고 절대값을 저장한다.
-        if qty < 0:
-            is_return = True
-            qty = abs(qty)
-
-        if qty <= 0:
+        # 반품 수량은 raw에서 -1로 내려오는 사례가 있으므로 시트에는 절대값 + 판매구분=반품 저장.
+        line_is_return = is_return_order or qty < 0
+        qty = abs(qty)
+        barcode = normalize_barcode(line.get("barcode"))
+        if not barcode:
             continue
-
-        # ----------------------------------------------------
-        # 상품 순번 / 상품 ID
-        # ----------------------------------------------------
-        item_idx = first_nonempty(
-            scalar_value(item.get("idx")),
-            scalar_value(item.get("item_idx")),
-            scalar_value(item.get("itemIdx")),
-            scalar_value(item.get("order_item_idx")),
-            scalar_value(item.get("orderItemIdx")),
-            scalar_value(item.get("line_no")),
-            scalar_value(item.get("lineNo")),
-            scalar_value(item_pos),
-        )
-
-        # ----------------------------------------------------
-        # 주문번호가 없는 특수 응답 대응
-        # ----------------------------------------------------
-        final_order_number = order_number
-
-        if not final_order_number:
-            final_order_number = first_nonempty(
-                scalar_value(item.get("order_number")),
-                scalar_value(item.get("orderNumber")),
-                scalar_value(item.get("order_no")),
-                scalar_value(item.get("orderNo")),
-            )
-
-        # ----------------------------------------------------
-        # 매장도 상품 내부에 존재할 수 있음
-        # ----------------------------------------------------
-        final_store = store_name
-
-        if not final_store:
-            item_store = as_dict(item.get("store"))
-
-            final_store = norm(first_nonempty(
-                scalar_value(item.get("store_name")),
-                scalar_value(item.get("storeName")),
-                scalar_value(item_store.get("name")),
-                scalar_value(item_store.get("store_name")),
-                scalar_value(item_store.get("storeName")),
-            ))
 
         sales.append({
             "date": order_date.strftime("%Y-%m-%d"),
-            "store": final_store,
-            "barcode": str(barcode).strip(),
-            "name": name,
-            "option": option,
+            "store": store_name,
+            "barcode": barcode,
+            "name": str(line.get("name") or "").strip(),
+            "option": str(line.get("option") or "").strip(),
             "qty": qty,
-            "receipt": receipt,
-            "order_number": str(final_order_number).strip(),
-            "item_idx": str(item_idx).strip(),
-            "sale_type": "반품" if is_return else "판매",
-            "datetime": order_datetime,
+            "receipt": str(receipt).strip(),
+            "order_number": str(order_number).strip(),
+            "item_idx": str(line.get("item_idx") or pos).strip(),
+            "sale_type": "반품" if line_is_return else "판매",
+            "datetime": str(order_datetime).strip(),
         })
 
     return sales
@@ -1427,7 +1484,13 @@ def get_sales_page(
                 f"기간={start_date}~{end_date} 응답: {res.status_code}"
             )
             if res.status_code == 200:
-                payload = res.json()
+                # [1단계] Sellmate가 돌려준 HTTP body 원문을 먼저 저장한다.
+                raw_path = _raw_order_path(start_date, end_date, page)
+                save_raw_response(raw_path, res.content)
+                print(f"  💾 원본 응답 저장: {raw_path} ({len(res.content):,} bytes)")
+
+                # [2단계] 저장된 원본 파일을 다시 읽어서 JSON 파싱/가공한다.
+                payload = load_raw_json(raw_path)
                 orders = find_list_payload(payload)
                 last_page = get_last_page(payload, len(orders))
                 if len(orders) == PER_PAGE:
@@ -1463,7 +1526,7 @@ def sync_sales(session: requests.Session, sales_ws: gspread.Worksheet, existing_
 
     while current <= today:
         end = min(current + timedelta(days=SALES_RANGE_DAYS - 1), today)
-        task_key = f"sales:{SELLMATE_DOMAIN}"
+        task_key = f"sales_v2:{SELLMATE_DOMAIN}"
         page = checkpoint_get(task_key, current, end)
         checkpoint_save(task_key, current, end, page, "진행중")
 
@@ -1482,20 +1545,38 @@ def sync_sales(session: requests.Session, sales_ws: gspread.Worksheet, existing_
             range_orders += len(orders)
             sales = []
 
+            detail_lookups = 0
+            detail_converted = 0
+
             for order_index, order in enumerate(orders):
                 converted = order_to_sales(order)
+
+                # 중요: /order 목록 API가 주문 헤더만 반환하는 경우
+                # /order/{receipt_number} 상세 API는 실제 영수증번호가 확인된 경우에만 조회한다.
+                if not converted:
+                    detail_candidates = _extract_detail_id_candidates(order)
+                    for detail_id in detail_candidates:
+                        detail_lookups += 1
+                        detail = get_order_detail(session, detail_id)
+                        if detail:
+                            merged = _merge_order_with_detail(order, detail)
+                            converted = order_to_sales(merged)
+                            if converted:
+                                detail_converted += len(converted)
+                                break
+
                 sales.extend(converted)
 
-                # 첫 페이지에서 변환 실패한 주문 구조를 확인하기 위한 진단
+                # 최초 실패 샘플은 한 번만 출력한다.
                 if page == 1 and order_index < 3 and not converted:
                     print("  ⚠️ 주문 변환 실패 샘플:")
-                    print(
-                        json.dumps(
-                            order,
-                            ensure_ascii=False,
-                            default=str,
-                        )[:3000]
-                    )
+                    print(json.dumps(order, ensure_ascii=False, default=str)[:3500])
+
+            if detail_lookups:
+                print(
+                    f"  🔍 상세 API 조회 {detail_lookups:,}건 / "
+                    f"상세에서 변환 성공 {detail_converted:,}행"
+                )
 
             new_count = append_sales_page(sales_ws, sales, seen)
             range_new += new_count
@@ -1525,186 +1606,8 @@ def sync_sales(session: requests.Session, sales_ws: gspread.Worksheet, existing_
 
 
 # ============================================================
-# 88코드 <-> P코드 영구 매핑
-# ============================================================
-
-def load_code_alias_map() -> None:
-    """
-    이전 실행에서 수집한 코드매핑 시트를 읽어 이번 실행의 메모리 매핑에 합친다.
-    """
-    sh = open_sheet()
-    try:
-        ws = sh.worksheet(CODE_MAP_SHEET)
-    except gspread.WorksheetNotFound:
-        print("ℹ️ 코드매핑 시트 없음 - 이번 실행에서 새로 생성합니다.")
-        return
-
-    values = ws.get_all_values()
-    if len(values) <= 1:
-        return
-
-    loaded = 0
-    for row in values[1:]:
-        if len(row) < 2:
-            continue
-        old_code = str(row[0] or "").strip()
-        p_code = str(row[1] or "").strip()
-        before = CODE_ALIAS_MAP.get(old_code)
-        register_code_alias(old_code, p_code)
-        if old_code in CODE_ALIAS_MAP and CODE_ALIAS_MAP.get(old_code) != before:
-            loaded += 1
-
-    print(f"🧭 기존 코드매핑 {len(CODE_ALIAS_MAP):,}건 로드")
-
-
-def save_code_alias_map() -> None:
-    """
-    이번 실행에서 새로 발견한 매핑까지 코드매핑 시트에 안전하게 덮어쓴다.
-    충돌난 코드는 저장하지 않는다.
-    """
-    sh = open_sheet()
-    ws = ensure_worksheet(sh, CODE_MAP_SHEET, 5000, 3)
-
-    header = ["구형바코드", "P코드", "수정시간"]
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-    rows = [
-        [old_code, p_code, now]
-        for old_code, p_code in sorted(CODE_ALIAS_MAP.items())
-        if old_code not in CODE_ALIAS_CONFLICTS
-    ]
-
-    ws.clear()
-    ws.update([header], "A1")
-    if rows:
-        for offset in range(0, len(rows), 5000):
-            chunk = rows[offset:offset + 5000]
-            start_row = offset + 2
-            end_row = start_row + len(chunk) - 1
-            ws.update(chunk, f"A{start_row}:C{end_row}")
-
-    print(f"💾 코드매핑 {len(rows):,}건 저장 완료")
-
-
-def code_map_needs_bootstrap() -> bool:
-    """
-    오늘 이미 동기화 완료 상태여도 코드매핑 시트가 아직 없거나 비어 있으면
-    이번 패치 적용 첫 실행은 계속 진행하도록 한다.
-    """
-    sh = open_sheet()
-    try:
-        ws = sh.worksheet(CODE_MAP_SHEET)
-        return len(ws.get_all_values()) < 2
-    except Exception:
-        return True
-
-
-# ============================================================
-# 상품마스터 P코드 보정
-# ============================================================
-
-def normalize_product_name(value: Any) -> str:
-    text = str(value or "").strip().lower()
-    for ch in (" ", "_", "-", "/", "(", ")", "[", "]"):
-        text = text.replace(ch, "")
-    return text
-
-
-def load_product_master_pcode_map() -> Dict[str, str]:
-    """
-    상품마스터의 상품명 -> P코드 매핑.
-    과거 매출데이터에 88코드가 남아 있어도 판매속도는 즉시 P코드로 표시되도록 보정한다.
-    """
-    sh = open_sheet()
-    try:
-        ws = sh.worksheet("상품마스터")
-    except gspread.WorksheetNotFound:
-        return {}
-
-    values = ws.get_all_values()
-    if len(values) <= 1:
-        return {}
-
-    header = [str(x).strip() for x in values[0]]
-    if "바코드" not in header or "상품명" not in header:
-        return {}
-
-    bi = header.index("바코드")
-    ni = header.index("상품명")
-    result: Dict[str, str] = {}
-
-    for row in values[1:]:
-        if len(row) <= max(bi, ni):
-            continue
-        code = str(row[bi] or "").strip()
-        name = str(row[ni] or "").strip()
-        if code and name and is_p_code(code):
-            result[normalize_product_name(name)] = code
-
-    print(f"🧭 상품마스터 P코드 매핑 {len(result):,}건 로드")
-    return result
-
-
-# ============================================================
 # 7-day velocity
 # ============================================================
-
-def normalize_product_option(value: Any) -> str:
-    """옵션명 비교용 정규화: 공백/대소문자 차이만 제거."""
-    return " ".join(str(value or "").strip().lower().split())
-
-
-def build_sales_pair_pcode_map(values: List[List[Any]], idx: Dict[str, int]) -> Tuple[Dict[Tuple[str, str], str], Dict[str, str]]:
-    """
-    매출데이터에 이미 존재하는 P코드 행을 이용해
-    (상품명 + 옵션명) -> P코드 매핑을 만든다.
-
-    같은 상품명+옵션명에 P코드가 2개 이상 존재하면 잘못 합칠 위험이 있으므로
-    그 조합은 자동 매핑하지 않는다.
-
-    이름만으로도 P코드가 정확히 1개뿐인 상품은 name_map으로 보조 매핑한다.
-    텍스타일퍼퓸처럼 같은 상품명에 여러 옵션/P코드가 있으면 이름만으로는 절대 매핑하지 않는다.
-    """
-    pair_candidates: Dict[Tuple[str, str], set] = {}
-    name_candidates: Dict[str, set] = {}
-
-    for row in values[1:]:
-        if len(row) <= max(idx.values()):
-            continue
-
-        barcode = str(row[idx["바코드"]] or "").strip()
-        if not is_p_code(barcode):
-            continue
-
-        name_key = normalize_product_name(row[idx["상품명"]])
-        option_key = normalize_product_option(row[idx["옵션명"]])
-
-        if not name_key:
-            continue
-
-        pair_key = (name_key, option_key)
-        pair_candidates.setdefault(pair_key, set()).add(barcode)
-        name_candidates.setdefault(name_key, set()).add(barcode)
-
-    pair_map: Dict[Tuple[str, str], str] = {
-        key: next(iter(codes))
-        for key, codes in pair_candidates.items()
-        if len(codes) == 1
-    }
-
-    name_map: Dict[str, str] = {
-        key: next(iter(codes))
-        for key, codes in name_candidates.items()
-        if len(codes) == 1
-    }
-
-    ambiguous_pairs = sum(1 for codes in pair_candidates.values() if len(codes) > 1)
-    print(
-        f"🧭 매출 P코드 매핑: 상품+옵션 {len(pair_map):,}건 / "
-        f"이름 단일매핑 {len(name_map):,}건 / 애매한 조합 {ambiguous_pairs:,}건"
-    )
-    return pair_map, name_map
-
 
 def calculate_7day_velocity() -> None:
     sh = open_sheet()
@@ -1733,87 +1636,36 @@ def calculate_7day_velocity() -> None:
     start = today - timedelta(days=SALES_AVERAGE_DAYS - 1)
     summary: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
-    # 핵심:
-    # 같은 상품명에 여러 SKU가 있는 상품은 "상품명"만으로 매핑하면 오매핑된다.
-    # 따라서 기존 매출데이터의 P코드 행을 기반으로 "상품명 + 옵션명" 매핑을 최우선 사용한다.
-    pair_pcode_map, unique_name_pcode_map = build_sales_pair_pcode_map(values, idx)
-
-    remapped_count = 0
-    unmapped_legacy = {}
-
     for row in values[1:]:
         if len(row) <= max(idx.values()):
             continue
-
         d = parse_date(row[idx["날짜"]])
         if not d or d < start or d > today:
             continue
-
         store = row[idx["매장"]].strip()
-        barcode = row[idx["바코드"]].strip()
-        product_name = row[idx["상품명"]].strip()
-        option = row[idx["옵션명"]].strip()
-
-        # 과거 88코드 → 현재 P코드 보정
-        # 1순위: 상품명 + 옵션명 정확 매핑
-        # 2순위: 해당 상품명에 P코드가 딱 1개뿐인 경우에만 이름 단독 매핑
-        if barcode and not is_p_code(barcode):
-            # 1순위: Sellmate 동일 상품 line에서 직접 수집한 정확한 88 -> P 매핑
-            mapped = CODE_ALIAS_MAP.get(barcode, "")
-
-            # 2순위: 상품명 + 옵션명 조합
-            if not mapped:
-                name_key = normalize_product_name(product_name)
-                option_key = normalize_product_option(option)
-                mapped = pair_pcode_map.get((name_key, option_key), "")
-
-                # 3순위: 상품명에 P코드가 딱 1개뿐인 경우만 보조
-                if not mapped:
-                    mapped = unique_name_pcode_map.get(name_key, "")
-
-            if mapped:
-                barcode = mapped
-                remapped_count += 1
-            else:
-                unmapped_legacy[(barcode, product_name, option)] = True
-
+        barcode = normalize_barcode(row[idx["바코드"]])
         if not store or not barcode:
             continue
-
         try:
             qty = int(float(row[idx["판매수량"]] or 0))
         except (ValueError, TypeError):
             qty = 0
-
         if row[idx["판매구분"]].strip() == "반품":
             qty = -qty
 
-        # 88코드와 P코드가 같은 P코드로 보정되면 여기서 자동 합산됨
         key = (store, barcode)
         if key not in summary:
             summary[key] = {
                 "store": store,
                 "barcode": barcode,
-                "name": product_name,
-                "option": option,
+                "name": row[idx["상품명"]],
+                "option": row[idx["옵션명"]],
                 "qty": 0,
             }
-
         summary[key]["qty"] += qty
 
-        # P코드 행에 옵션명이 있으면 화면용 옵션도 보강
-        if option and not summary[key].get("option"):
-            summary[key]["option"] = option
-
     output = [VELOCITY_HEADER]
-    legacy_velocity = []
-
     for item in sorted(summary.values(), key=lambda x: (x["store"], x["barcode"])):
-        if not is_p_code(item["barcode"]):
-            legacy_velocity.append(
-                (item["store"], item["barcode"], item["name"], item.get("option", ""))
-            )
-
         qty = int(item["qty"])
         output.append([
             today.isoformat(),
@@ -1821,7 +1673,7 @@ def calculate_7day_velocity() -> None:
             item["store"],
             item["barcode"],
             item["name"],
-            item.get("option", ""),
+            item["option"],
             qty,
             round(qty / SALES_AVERAGE_DAYS, 2),
             SALES_AVERAGE_DAYS,
@@ -1829,22 +1681,13 @@ def calculate_7day_velocity() -> None:
 
     ws.clear()
     ws.update(output[:1], "A1")
-
     for offset in range(1, len(output), 5000):
         chunk = output[offset:offset + 5000]
         start_row = offset + 1
         end_row = start_row + len(chunk) - 1
         ws.update(chunk, f"A{start_row}:I{end_row}")
 
-    print(f"🔄 최근 7일 88코드 → P코드 보정 {remapped_count:,}행")
     print(f"📈 판매속도 {len(output) - 1:,}개 상품 계산 완료")
-
-    if legacy_velocity:
-        print(f"⚠️ 판매속도에 P코드로 보정하지 못한 상품 {len(legacy_velocity):,}건")
-        for item in legacy_velocity[:30]:
-            print("   fallback:", item)
-    else:
-        print("✅ 판매속도 바코드 100% P코드 확인")
 
 
 # ============================================================
@@ -1889,14 +1732,11 @@ def main() -> None:
     print("========================================")
     validate_config()
 
-    # 과거 실행에서 수집한 88 -> P 매핑을 먼저 로드
-    load_code_alias_map()
-
-    already_done = check_daily_done()
-    if already_done and not code_map_needs_bootstrap():
+    if check_daily_done():
         return
-    if already_done:
-        print("🔄 코드매핑 최초 구축을 위해 오늘 완료 상태여도 1회 재조회합니다.")
+
+    # 구형 88코드 -> 현재 P코드 매핑을 먼저 로드
+    load_barcode_alias_map()
 
     session = issue_external_token()
     store_map = get_store_list(session)
@@ -1908,6 +1748,10 @@ def main() -> None:
     sh = open_sheet()
     sales_ws = ensure_worksheet(sh, SALES_SHEET, 200000, len(SALES_HEADER))
     ensure_header(sales_ws, SALES_HEADER)
+
+    # 기존 최근 14일 데이터도 먼저 P코드로 보정
+    normalize_recent_sales_barcodes(sales_ws, SALES_RANGE_DAYS)
+
     existing_keys = load_existing_sale_keys(sales_ws)
 
     sales_ok = False
@@ -1918,8 +1762,6 @@ def main() -> None:
         print("ℹ️ 체크포인트가 저장되어 다음 실행에서 중단된 페이지부터 재개합니다.")
 
     if sales_ok:
-        # Sellmate 주문/재고 응답에서 수집한 정확한 88 -> P 매핑 저장
-        save_code_alias_map()
         calculate_7day_velocity()
         write_daily_log(stock_ok, True)
         print("========================================")
