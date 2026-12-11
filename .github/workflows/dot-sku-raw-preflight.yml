@@ -42,14 +42,20 @@ jobs:
               for page in range(1, 121):
                   with redirect_stdout(StringIO()):
                       orders, last_page = sync.get_sales_page(session, page, day, day)
+                  if page == 1:
+                      payload = sync.load_raw_json(sync._raw_order_path(day, day, page))
+                      if isinstance(payload, dict):
+                          buckets = [payload] + [payload.get(k) for k in ('meta','pagination','paginate','pageInfo','page_info','paging')]
+                          numbers = [{k: d[k] for k in ('total','totalItems','totalCount','lastPage','perPage') if k in d and str(d[k]).isdigit()} for d in buckets if isinstance(d, dict)]
+                          print(f'METADATA PAGE_SIZE={page_size} {numbers}',flush=True)
                   fingerprint = tuple(str(o.get('idx')) for o in orders)
                   if orders and fingerprint in history:
                       counts['repeated_page'] += 1
                   history.add(fingerprint)
-                  for order in orders:
+                  for i, order in enumerate(orders,1):
                       orders_seen[str(order.get('idx'))] += 1
                       for key, seen_date, row in raw_sync.normalize_order(order):
-                          ordinal = (seen_date.isoformat(), page)
+                          ordinal = (seen_date.isoformat(), page, i)
                           if seen_date != day:
                               counts['wrong_date'] += 1
                           record = tuple(row)
@@ -71,8 +77,8 @@ jobs:
           
           target = date(2026,11,18)
           a, ca = read_day(target, 100, {})
-          b, cb = read_day(target, 60, {})
-          print(f'NOV18_PAGE_SIZE_COMPARISON ONLY_100={len(a.keys()-b.keys())} ONLY_60={len(b.keys()-a.keys())} DIFFERENT_VALUES={sum(a[k]!=b[k] for k in a.keys()&b.keys())}',flush=True)
+          b, cb = read_day(target, 73, {})
+          print(f'NOV18_PAGE_SIZE_COMPARISON ONLY_100={len(a.keys()-b.keys())} ONLY_73={len(b.keys()-a.keys())} DIFFERENT_VALUES={sum(a[k]!=b[k] for k in a.keys()&b.keys())}',flush=True)
           if not (ca['identical'] or ca['conflict']):
               seen = {}
               for offset in range(-6,1):
