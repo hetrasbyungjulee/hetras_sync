@@ -1,7 +1,7 @@
 import copy
 import unittest
 from datetime import date
-from raw_sync import normalize_order,collect_snapshot,plan_updates,validate_snapshot,read_existing,HEADER
+from raw_sync import normalize_order,collect_snapshot,plan_updates,validate_snapshot,read_existing,HEADER,verify_readback,summarize_snapshot
 from migrate_raw_daily import aggregate,source_date
 
 DAY=date(2026,10,30)
@@ -60,6 +60,67 @@ class DailyTests(unittest.TestCase):
 
     def test_duplicate_lines_rejected(self):
         with self.assertRaises(RuntimeError):collect_snapshot(lambda *args:([order(),order()],1,100),DAY,DAY)
+
+    @staticmethod
+    def pages(groups,size,total=None):
+        def api(page,*_):
+            return groups[page-1],len(groups),size,total
+        return api
+
+    def test_adjacent_overlap_is_counted_once_after_independent_agreement(self):
+        a,b,c=order(3,1),order(5,2),order(-2,3)
+        first=self.pages([[a,b],[b,c]],2,3)
+        second=self.pages([[a,b,c]],3,3)
+        result=collect_snapshot(first,DAY,DAY,second)
+        self.assertEqual(next(iter(result.values()))[3],6)
+
+    def test_incomplete_layout_without_duplicate_is_not_trusted(self):
+        a,b,c=order(3,1),order(5,2),order(-2,3)
+        first=self.pages([[a,b]],2,3)
+        second=self.pages([[a,b,c]],3,3)
+        third=self.pages([[a],[b],[c]],1,3)
+        result=collect_snapshot(first,DAY,DAY,second,third)
+        self.assertEqual(next(iter(result.values()))[3],6)
+
+    def test_adjacent_overlap_can_move_inside_a_page_in_other_layout(self):
+        a,b,c=order(3,1),order(5,2),order(-2,3)
+        first=self.pages([[a,b],[b,c]],2,3)
+        second=self.pages([[a,b,b,c]],4,3)
+        result=collect_snapshot(first,DAY,DAY,second)
+        self.assertEqual(next(iter(result.values()))[3],6)
+
+    def test_unequal_layouts_without_tiebreak_are_rejected(self):
+        a,b,c=order(3,1),order(5,2),order(-2,3)
+        with self.assertRaisesRegex(RuntimeError,'page sizes disagree'):
+            collect_snapshot(self.pages([[a,b],[b,c]],2),DAY,DAY,self.pages([[a,c]],3))
+
+    def test_same_order_id_with_different_quantity_is_not_dropped(self):
+        a,b,c=order(3,1),order(5,2),order(-2,3)
+        changed=order(6,2)
+        with self.assertRaisesRegex(RuntimeError,'Conflicting order'):
+            collect_snapshot(self.pages([[a,b],[changed,c]],2),DAY,DAY,self.pages([[a,b,c]],3))
+
+    def test_order_line_repeated_within_same_order_is_rejected(self):
+        a=order(3,1)
+        a['ordered_unit'].append(copy.deepcopy(a['ordered_unit'][0]))
+        with self.assertRaisesRegex(RuntimeError,'within one order'):
+            collect_snapshot(self.pages([[a]],5),DAY,DAY)
+
+    def test_reconciled_total_is_checked(self):
+        a,b,c=order(3,1),order(5,2),order(-2,3)
+        with self.assertRaisesRegex(RuntimeError,'order total'):
+            collect_snapshot(self.pages([[a,b],[b,c]],2,4),DAY,DAY,self.pages([[a,b,c]],3,4))
+
+    def test_missing_date_does_not_allow_publishing(self):
+        with self.assertRaisesRegex(RuntimeError,'No in-scope store data'):
+            summarize_snapshot({},DAY,DAY)
+
+    def test_readback_checks_zeroed_rows(self):
+        key=('2026-10-30','안국','PHEKRTEST')
+        updates=[(2,[*key,0])]
+        with self.assertRaisesRegex(RuntimeError,'verification failed'):
+            verify_readback({},updates,{key:(2,[*key,9])},2,2)
+        verify_readback({},updates,{key:(2,[*key,0])},2,2)
 
     def test_network_failure_does_not_produce_partial_snapshot(self):
         def api(page,*args):

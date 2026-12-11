@@ -31,3 +31,16 @@ RAW에는 `판매일 / 매장 / 바코드 / 순판매수량` 네 열만 저장�
 검증: `python -m unittest -v test_raw_sync.py`
 
 실행: `python -u raw_sync.py` / 조회만: `python -u raw_sync.py --dry-run`
+
+## Page overlaps and destination verification
+
+A repeated order is never silently counted or suppressed. Exact consecutive repeats
+are accepted once only when a different page size independently reproduces the
+complete set of orders and agrees with any declared order count. Conflicting order
+contents, repeated lines within one order, repeated pages, and unverified omissions
+fail closed. No order, receipt, or customer identifier is written to verification logs.
+
+The runtime reports coverage by date and store, refuses dates with no in-scope data,
+reads back every planned value (including quantities set to zero), and confirms
+Summary C1 and the RAW checkpoint date before reporting success. The existing
+Korea-time 06:00 schedule and 7-day correction window remain unchanged.

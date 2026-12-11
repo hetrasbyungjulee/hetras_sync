@@ -6,9 +6,9 @@ on:
 permissions:
   contents: read
 jobs:
-  source-diagnostic:
+  staged-dry-run:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -16,71 +16,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Run SKU regression tests
+        run: python -m unittest -v test_raw_sync.py
       - run: python -m pip install requests gspread google-auth
-      - name: Compare source pages without sheet access
+      - name: Validate the full repair window without writing
         env:
           SELLMATE_CLIENT_ID: ${{ secrets.SELLMATE_CLIENT_ID }}
           SELLMATE_CLIENT_SECRET: ${{ secrets.SELLMATE_CLIENT_SECRET }}
           SELLMATE_DOMAIN: ${{ secrets.SELLMATE_DOMAIN }}
-        run: |
-          python -u - <<'PY'
-          from collections import Counter
-          from contextlib import redirect_stdout
-          from datetime import date, timedelta
-          from io import StringIO
-          import sync
-          import raw_sync
-          
-          with redirect_stdout(StringIO()):
-              session = sync.issue_external_token()
-          
-          def read_day(day, page_size, seen):
-              sync.PER_PAGE = page_size
-              history, counts, examples = set(), Counter(), []
-              canonical = {}
-              orders_seen = Counter()
-              for page in range(1, 121):
-                  with redirect_stdout(StringIO()):
-                      orders, last_page = sync.get_sales_page(session, page, day, day)
-                  if page == 1:
-                      payload = sync.load_raw_json(sync._raw_order_path(day, day, page))
-                      if isinstance(payload, dict):
-                          buckets = [payload] + [payload.get(k) for k in ('meta','pagination','paginate','pageInfo','page_info','paging')]
-                          numbers = [{k: d[k] for k in ('total','totalItems','totalCount','lastPage','perPage') if k in d and str(d[k]).isdigit()} for d in buckets if isinstance(d, dict)]
-                          print(f'METADATA PAGE_SIZE={page_size} {numbers}',flush=True)
-                  fingerprint = tuple(str(o.get('idx')) for o in orders)
-                  if orders and fingerprint in history:
-                      counts['repeated_page'] += 1
-                  history.add(fingerprint)
-                  for i, order in enumerate(orders,1):
-                      orders_seen[str(order.get('idx'))] += 1
-                      for key, seen_date, row in raw_sync.normalize_order(order):
-                          ordinal = (seen_date.isoformat(), page, i)
-                          if seen_date != day:
-                              counts['wrong_date'] += 1
-                          record = tuple(row)
-                          if key in seen:
-                              previous, loc = seen[key]
-                              kind = 'identical' if previous == record else 'conflict'
-                              counts[kind] += 1
-                              if len(examples) < 10:
-                                  examples.append((kind, loc, ordinal, tuple(i for i,(a,b) in enumerate(zip(previous,record)) if a!=b)))
-                          else:
-                              seen[key] = (record, ordinal)
-                          canonical.setdefault(key, set()).add(record)
-                  if not orders or len(orders) < page_size or page >= last_page:
-                      break
-              else:
-                  raise RuntimeError('diagnostic page limit reached')
-              print(f'DAY={day} PAGE_SIZE={page_size} PAGES={page} ORDERS={len(orders_seen)} REPEATED_ORDERS={sum(x-1 for x in orders_seen.values())} UNIQUE_LINES={len(canonical)} DUPLICATES={dict(counts)} EXAMPLES={examples}',flush=True)
-              return canonical, counts
-          
-          target = date(2026,11,18)
-          a, ca = read_day(target, 100, {})
-          b, cb = read_day(target, 73, {})
-          print(f'NOV18_PAGE_SIZE_COMPARISON ONLY_100={len(a.keys()-b.keys())} ONLY_73={len(b.keys()-a.keys())} DIFFERENT_VALUES={sum(a[k]!=b[k] for k in a.keys()&b.keys())}',flush=True)
-          if not (ca['identical'] or ca['conflict']):
-              seen = {}
-              for offset in range(-6,1):
-                  read_day(target + timedelta(days=offset), 100, seen)
-          PY
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+          RAW_SPREADSHEET_ID: 1hGSFTLZxa9ObtDPdMtiCbxcU0GnTlsO9Xq3tMAQOuTQ
+        run: python -u raw_sync.py --dry-run
