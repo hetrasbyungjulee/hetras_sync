@@ -38,7 +38,9 @@ A repeated order is never silently counted or suppressed. Exact consecutive repe
 are accepted once only when a different page size independently reproduces the
 complete set of orders and agrees with any declared order count. Conflicting order
 contents, repeated lines within one order, repeated pages, and unverified omissions
-fail closed. No order, receipt, or customer identifier is written to verification logs.
+fail closed. When deterministic page overlaps hide different orders, a three-layout
+reconciliation is allowed only if every recovered order agrees in at least two
+layouts and the reconstructed unique count matches the stable, declared total. No order, receipt, or customer identifier is written to verification logs.
 
 The runtime reports coverage by date and store, refuses dates with no in-scope data,
 reads back every planned value (including quantities set to zero), and confirms

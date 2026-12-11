@@ -1,7 +1,7 @@
 import copy
 import unittest
 from datetime import date
-from raw_sync import normalize_order,collect_snapshot,plan_updates,validate_snapshot,read_existing,HEADER,verify_readback,summarize_snapshot
+from raw_sync import normalize_order,collect_snapshot,plan_updates,validate_snapshot,read_existing,HEADER,verify_readback,summarize_snapshot,DayOrders,reconcile_overlapping_layouts
 from migrate_raw_daily import aggregate,source_date
 
 DAY=date(2026,10,30)
@@ -110,6 +110,39 @@ class DailyTests(unittest.TestCase):
         a,b,c=order(3,1),order(5,2),order(-2,3)
         with self.assertRaisesRegex(RuntimeError,'order total'):
             collect_snapshot(self.pages([[a,b],[b,c]],2,4),DAY,DAY,self.pages([[a,b,c]],3,4))
+
+    @staticmethod
+    def observed(records,overlaps,total):
+        result=DayOrders()
+        result.records=dict(records)
+        result.overlaps=overlaps
+        result.totals={total} if total is not None else set()
+        return result
+
+    def test_complementary_overlaps_recover_orders_witnessed_twice(self):
+        a,b,c,d,e=[order(qty,i) for i,qty in enumerate([2,4,8,16,32],1)]
+        primary=self.pages([[a,b],[b,d],[e]],2,5)  # C omitted
+        second=self.pages([[a,c],[c,d],[e]],2,5)  # B omitted
+        third=self.pages([[a,b],[b,c],[e]],2,5)  # D omitted
+        result=collect_snapshot(primary,DAY,DAY,second,third)
+        self.assertEqual(next(iter(result.values()))[3],62)
+
+    def test_complementary_overlaps_refuse_single_witness(self):
+        m=self.observed({'a':1,'b':2},1,3)
+        n=self.observed({'a':1,'c':3},1,3)
+        self.assertIsNone(reconcile_overlapping_layouts((m,m,n)))
+
+    def test_complementary_overlaps_refuse_conflicting_values(self):
+        m=self.observed({'a':1,'b':2},1,3)
+        n=self.observed({'a':1,'c':3},1,3)
+        o=self.observed({'b':9,'c':3},1,3)
+        self.assertIsNone(reconcile_overlapping_layouts((m,n,o)))
+
+    def test_complementary_overlaps_require_authoritative_total(self):
+        m=self.observed({'a':1,'b':2},1,None)
+        n=self.observed({'a':1,'c':3},1,None)
+        o=self.observed({'b':2,'c':3},1,None)
+        self.assertIsNone(reconcile_overlapping_layouts((m,n,o)))
 
     def test_missing_date_does_not_allow_publishing(self):
         with self.assertRaisesRegex(RuntimeError,'No in-scope store data'):

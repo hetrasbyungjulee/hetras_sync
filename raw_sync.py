@@ -2,7 +2,7 @@
 import argparse
 import json
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -113,6 +113,31 @@ def collect_day(api,day):
     raise RuntimeError(f'API pagination limit reached on {day}')
 
 
+def reconcile_overlapping_layouts(layouts):
+    # A returned overlap can mask a different missing order at each page size.
+    # Accept complementary pages only when the API total is stable, every returned
+    # row is explained by its per-layout overlaps, and every order is reproduced
+    # by at least two independent layouts with identical contents.
+    totals=set().union(*(layout.totals for layout in layouts))
+    if len(layouts)<3 or len(totals)!=1:
+        return None
+    total=next(iter(totals))
+    if any(layout.totals!={total} or len(layout.records)+layout.overlaps!=total for layout in layouts):
+        return None
+    recovered=DayOrders()
+    witnessed=Counter()
+    for layout in layouts:
+        for key,value in layout.records.items():
+            if key in recovered.records and recovered.records[key]!=value:
+                return None
+            recovered.records[key]=value
+            witnessed[key]+=1
+    if len(recovered.records)!=total or any(n<2 for n in witnessed.values()):
+        return None
+    recovered.totals=totals
+    return recovered
+
+
 def choose_day(day,primary,confirm_api=None,tiebreak_api=None):
     if not primary.overlaps and primary.count_matches(primary.totals):
         return primary
@@ -132,6 +157,11 @@ def choose_day(day,primary,confirm_api=None,tiebreak_api=None):
             if left.agrees(right) and left.contains(other) and left.count_matches(totals):
                 print(f'RAW_PAGINATION_RECONCILED date={day} orders={len(left.records)}',flush=True)
                 return left
+        recovered=reconcile_overlapping_layouts((primary,second,third))
+        if recovered is not None:
+            print(f'RAW_PAGINATION_RECONCILED date={day} orders={len(recovered.records)} '
+                  f'recovered={len(recovered.records)-len(primary.records)} layouts=3',flush=True)
+            return recovered
     raise RuntimeError(f'Sellmate page sizes disagree or do not match the order total on {day}')
 
 

@@ -6,9 +6,9 @@ on:
 permissions:
   contents: read
 jobs:
-  source-diagnostic:
+  staged-dry-run:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -16,43 +16,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Run SKU regression tests
+        run: python -m unittest -v test_raw_sync.py
       - run: python -m pip install requests gspread google-auth
-      - name: Compare source pages without sheet access
+      - name: Validate the full repair window without writing
         env:
           SELLMATE_CLIENT_ID: ${{ secrets.SELLMATE_CLIENT_ID }}
           SELLMATE_CLIENT_SECRET: ${{ secrets.SELLMATE_CLIENT_SECRET }}
           SELLMATE_DOMAIN: ${{ secrets.SELLMATE_DOMAIN }}
-        run: |
-          python -u - <<'PY'
-          from datetime import date
-          from contextlib import redirect_stdout
-          from io import StringIO
-          import raw_sync as raw
-          import sync
-          with redirect_stdout(StringIO()):
-              session=sync.issue_external_token()
-          day=date(2026,11,18)
-          results={}
-          for size in (100,73,89,60):
-              sync.PER_PAGE=size
-              def api(page,start,end):
-                  with redirect_stdout(StringIO()):
-                      orders,last=sync.get_sales_page(session,page,start,end)
-                  total=None
-                  if page==1:
-                      payload=sync.load_raw_json(sync._raw_order_path(start,end,page))
-                      total=raw.declared_order_total(payload)
-                  return orders,last,size,total
-              try:
-                  result=raw.collect_day(api,day)
-                  results[size]=result
-                  print(f'LAYOUT size={size} count={len(result.records)} overlaps={result.overlaps} totals={sorted(result.totals)} in_scope_lines={sum(len(x[-1]) for x in result.records.values())}',flush=True)
-              except RuntimeError as err:
-                  print(f'LAYOUT_FAILED size={size} error={err}',flush=True)
-          for i,x in results.items():
-              for j,y in results.items():
-                  if i>=j:continue
-                  print(f'COMPARE {i}/{j} only_first={len(x.records.keys()-y.records.keys())} only_second={len(y.records.keys()-x.records.keys())} different={sum(x.records[k]!=y.records[k] for k in x.records.keys()&y.records.keys())}',flush=True)
-          if len(results)<2:
-              raise RuntimeError('insufficient independent comparison')
-          PY
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+          RAW_SPREADSHEET_ID: 1hGSFTLZxa9ObtDPdMtiCbxcU0GnTlsO9Xq3tMAQOuTQ
+        run: python -u raw_sync.py --dry-run
