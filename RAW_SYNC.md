@@ -46,3 +46,9 @@ The runtime reports coverage by date and store, refuses dates with no in-scope d
 reads back every planned value (including quantities set to zero), and confirms
 Summary C1 and the RAW checkpoint date before reporting success. The existing
 Korea-time 06:00 schedule and 7-day correction window remain unchanged.
+
+The one-time legacy compaction and October 29 CSV reconciliation are not run by
+normal pushes, dispatches, or scheduled imports on an already compact RAW.
+For a separately approved legacy migration, first verify the backup and run
+`check_raw_projection.py` before `migrate_raw_daily.py`. For regular import updates,
+validate the actual date range with `raw_sync.py --dry-run` before deployment.
