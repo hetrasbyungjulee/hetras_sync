@@ -2,7 +2,7 @@
 import argparse
 import json
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -50,34 +50,151 @@ def normalize_order(order):
     return result
 
 
-def collect_snapshot(api,start,end):
+class DayOrders:
+    def __init__(self):
+        self.records={}
+        self.totals=set()
+        self.overlaps=0
+
+    def agrees(self,other):
+        return self.records==other.records
+
+    def contains(self,other):
+        return all(self.records.get(k)==v for k,v in other.records.items())
+
+    def count_matches(self,totals):
+        return not totals or totals=={len(self.records)}
+
+
+def collect_day(api,day):
+    result=DayOrders()
+    page_ids=set()
+    locations={}
+    for page in range(1,10001):
+        response=api(page,day,day)
+        orders,last_page,page_size=response[:3]
+        total=response[3] if len(response)>3 else None
+        if total is not None:
+            result.totals.add(total)
+        fingerprint=tuple(str(o.get('idx')) for o in orders)
+        if orders and fingerprint in page_ids:
+            raise RuntimeError(f'Repeated API page on {day}; refusing incomplete snapshot')
+        page_ids.add(fingerprint)
+        for position,order in enumerate(orders):
+            if order.get('idx') is None:
+                raise RuntimeError(f'Order ID missing on {day}')
+            key=str(order['idx'])
+            lines={}
+            for identity,when,row in normalize_order(order):
+                if when!=day:
+                    raise RuntimeError(f'API returned an unexpected transaction date for {day}')
+                if identity in lines:
+                    raise RuntimeError(f'Duplicate line ID within one order on {day}')
+                lines[identity]=tuple(row)
+            terminal=order.get('terminal') or {}
+            transaction=order.get('transaction') or terminal.get('transaction') or {}
+            receipt=order.get('receipt') or terminal.get('receipt') or {}
+            value=(str(transaction.get('datetime')),str(receipt.get('number')),
+                   str(order.get('type')),str(order.get('status')),tuple(sorted(lines.items())))
+            if key in result.records:
+                previous_page,previous_position,previous_n=locations[key]
+                if result.records[key]!=value:
+                    raise RuntimeError(f'Conflicting order contents for one ID on {day}')
+                adjacent=(previous_page==page and previous_position+1==position)
+                boundary=(previous_page==page-1 and previous_position==previous_n-1 and position==0)
+                if not(adjacent or boundary):
+                    raise RuntimeError(f'Non-adjacent repeated order on {day}')
+                result.overlaps+=1
+            else:
+                result.records[key]=value
+            locations[key]=(page,position,len(orders))
+        if not orders or len(orders)<page_size or page>=last_page:
+            return result
+    raise RuntimeError(f'API pagination limit reached on {day}')
+
+
+def reconcile_overlapping_layouts(layouts):
+    # A returned overlap can mask a different missing order at each page size.
+    # Accept complementary pages only when the API total is stable, every returned
+    # row is explained by its per-layout overlaps, and every order is reproduced
+    # by at least two independent layouts with identical contents.
+    totals=set().union(*(layout.totals for layout in layouts))
+    if len(layouts)<3 or len(totals)!=1:
+        return None
+    total=next(iter(totals))
+    if any(layout.totals!={total} or len(layout.records)+layout.overlaps!=total for layout in layouts):
+        return None
+    recovered=DayOrders()
+    witnessed=Counter()
+    for layout in layouts:
+        for key,value in layout.records.items():
+            if key in recovered.records and recovered.records[key]!=value:
+                return None
+            recovered.records[key]=value
+            witnessed[key]+=1
+    if len(recovered.records)!=total or any(n<2 for n in witnessed.values()):
+        return None
+    recovered.totals=totals
+    return recovered
+
+
+def choose_day(day,primary,confirm_api=None,tiebreak_api=None):
+    if not primary.overlaps and primary.count_matches(primary.totals):
+        return primary
+    if confirm_api is None:
+        raise RuntimeError(f'Overlapping pages or order count mismatch on {day}')
+    second=collect_day(confirm_api,day)
+    totals=primary.totals|second.totals
+    if primary.agrees(second) and primary.count_matches(totals):
+        print(f'RAW_PAGE_OVERLAP_RECONCILED date={day} orders={len(primary.records)} overlap={primary.overlaps}',flush=True)
+        return primary
+    if tiebreak_api is not None:
+        third=collect_day(tiebreak_api,day)
+        totals|=third.totals
+        # Prefer two independent, identical and complete sets, never a union
+        # that cannot be reproduced or a smaller set that drops existing records.
+        for left,right,other in ((primary,second,third),(primary,third,second),(second,third,primary)):
+            if left.agrees(right) and left.contains(other) and left.count_matches(totals):
+                print(f'RAW_PAGINATION_RECONCILED date={day} orders={len(left.records)}',flush=True)
+                return left
+        recovered=reconcile_overlapping_layouts((primary,second,third))
+        if recovered is not None:
+            print(f'RAW_PAGINATION_RECONCILED date={day} orders={len(recovered.records)} '
+                  f'recovered={len(recovered.records)-len(primary.records)} layouts=3',flush=True)
+            return recovered
+    raise RuntimeError(f'Sellmate page sizes disagree or do not match the order total on {day}')
+
+
+def collect_snapshot(api,start,end,confirm_api=None,tiebreak_api=None):
     daily=defaultdict(int)
     identities=set()
     current=start
     while current<=end:
-        page=1
-        page_ids=set()
-        while True:
-            orders,last_page,page_size=api(page,current,current)
-            fingerprint=tuple(str(o.get('idx')) for o in orders)
-            if orders and fingerprint in page_ids:
-                raise RuntimeError('Repeated API page; refusing incomplete snapshot')
-            page_ids.add(fingerprint)
-            for order in orders:
-                for identity,when,row in normalize_order(order):
-                    if when!=current:
-                        raise RuntimeError('API returned an unexpected transaction date')
-                    if identity in identities:
-                        raise RuntimeError('Duplicate order-line identity in API snapshot')
-                    identities.add(identity)
-                    daily[tuple(row[:3])]+=row[3]
-            if not orders or len(orders)<page_size or page>=last_page:
-                break
-            page+=1
-            if page>10000:
-                raise RuntimeError('API pagination limit reached')
+        result=choose_day(current,collect_day(api,current),confirm_api,tiebreak_api)
+        for order in result.records.values():
+            for identity,row in order[-1]:
+                if identity in identities:
+                    raise RuntimeError(f'Order-line identity repeated across transaction dates on {current}')
+                identities.add(identity)
+                daily[tuple(row[:3])]+=row[3]
         current+=timedelta(days=1)
     return {key:[*key,qty] for key,qty in daily.items()}
+
+
+def declared_order_total(payload):
+    # Only recognized pagination total fields; absence is permitted.
+    if not isinstance(payload,dict):
+        return None
+    containers=[payload]+[payload.get(key) for key in
+        ('meta','pagination','paginate','pageInfo','page_info','paging')]
+    for container in containers:
+        if isinstance(container,dict):
+            value=container.get('total')
+            if type(value) is int and value>=0:
+                return value
+            if isinstance(value,str) and value.isdigit():
+                return int(value)
+    return None
 
 
 def read_existing(raw):
@@ -125,7 +242,7 @@ def cell(value):
             else {'stringValue':str(value)}}
 
 
-def get_complete_through(sh,raw,existing,end):
+def checkpoint_date(sh):
     meta=sh.fetch_sheet_metadata(params={'includeGridData':True,'ranges':"'raw'!A1",
         'fields':'sheets(data(rowData(values(note))))'})
     for sheet in meta.get('sheets',[]):
@@ -135,9 +252,40 @@ def get_complete_through(sh,raw,existing,end):
                 if STATE_MARKER in note:
                     data=json.loads(note.split(STATE_MARKER,1)[1])
                     return date.fromisoformat(data['complete_through'])
+    return None
+
+
+def get_complete_through(sh,raw,existing,end):
+    recorded=checkpoint_date(sh)
+    if recorded is not None:
+        return recorded
     # An absent status does not make partially written latest rows authoritative.
     latest=max((date.fromisoformat(k[0]) for k in existing),default=INITIAL_END)
     return min(latest-timedelta(days=1),end)
+
+
+def summarize_snapshot(snapshot,start,end):
+    by_day=defaultdict(set)
+    for day,store,_ in snapshot:
+        by_day[day].add(store)
+    current=start
+    while current<=end:
+        key=current.isoformat()
+        stores=by_day.get(key,set())
+        if not stores:
+            raise RuntimeError(f'No in-scope store data for {key}; not advancing checkpoint')
+        missing=','.join(sorted(STORES-stores)) or '-'
+        print(f'RAW_COVERAGE date={key} stores={len(stores)}/{len(STORES)} missing={missing}',flush=True)
+        current+=timedelta(days=1)
+
+
+def verify_readback(snapshot,updates,after,new_last,actual_last):
+    # Planned zeroes also need readback; the returned snapshot has no row for them.
+    expected=dict(snapshot)
+    expected.update((tuple(v[:3]),v) for _,v in updates)
+    if actual_last!=new_last or any(k not in after or after[k][1]!=v for k,v in expected.items()):
+        raise RuntimeError('Daily RAW verification failed; next run will reconcile fixed daily keys')
+
 
 
 def publish_status(sh,raw,end,ready=False):
@@ -188,21 +336,40 @@ def main():
     complete=get_complete_through(sh,raw,existing,end)
     start=max(date(2026,10,1),min(complete+timedelta(days=1),end)-timedelta(days=LOOKBACK_DAYS-1))
     session=sync.issue_external_token()
-    def api(page,start,end):
-        orders,last_page=sync.get_sales_page(session,page,start,end)
-        return orders,last_page,sync.PER_PAGE
-    snapshot=collect_snapshot(api,start,end)
+    def source_at(page_size):
+        def api(page,start,end):
+            previous=sync.PER_PAGE
+            try:
+                sync.PER_PAGE=page_size
+                orders,last_page=sync.get_sales_page(session,page,start,end)
+                total=None
+                if page==1:
+                    total=declared_order_total(sync.load_raw_json(sync._raw_order_path(start,end,page)))
+                return orders,last_page,page_size,total
+            finally:
+                sync.PER_PAGE=previous
+        return api
+    primary_size=sync.PER_PAGE
+    alternatives=[n for n in (73,89,67) if n!=primary_size]
+    snapshot=collect_snapshot(source_at(primary_size),start,end,
+                              source_at(alternatives[0]),source_at(alternatives[1]))
     validate_snapshot(snapshot,existing,start,end)
+    summarize_snapshot(snapshot,start,end)
     updates,new_last=plan_updates(snapshot,existing,last,start,end)
+    print(f'RAW_PLAN from={start} through={end} keys={len(snapshot)} updates={len(updates)}',flush=True)
     if args.dry_run:
         print('DAILY_RAW_DRY_RUN_OK: complete snapshot and update plan validated.')
         return
     write_updates(sh,raw,updates,new_last)
     after,actual_last=read_existing(raw)
-    if actual_last!=new_last or any(k not in after or after[k][1]!=v for k,v in snapshot.items()):
-        raise RuntimeError('Daily RAW verification failed; next run will reconcile fixed daily keys')
+    verify_readback(snapshot,updates,after,new_last,actual_last)
+    summary_day=sh.worksheet('Summary').acell('C1').value
+    if summary_day!=end.isoformat():
+        raise RuntimeError(f'Summary date is not {end}; not advancing checkpoint')
     publish_status(sh,raw,end)
-    print('DAILY_RAW_SYNC_OK: daily SKU quantities updated and verified.')
+    if checkpoint_date(sh)!=end:
+        raise RuntimeError('RAW checkpoint readback did not match the verified day')
+    print(f'DAILY_RAW_SYNC_OK: daily SKU quantities updated and verified through {end}.')
 
 
 if __name__=='__main__':main()
