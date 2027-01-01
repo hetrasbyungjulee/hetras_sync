@@ -33,7 +33,7 @@ jobs:
       - name: 상세 RAW 중복·반품·집계 검증
         run: python -m unittest -v test_report_detailed_raw.py
       - name: 12/31 보존된 API 원본 다운로드
-        if: github.event_name == 'push' || inputs.recover_2026 == true
+        if: github.event_name == 'workflow_dispatch' && inputs.recover_2026 == true
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
@@ -41,8 +41,10 @@ jobs:
           name: sellmate-raw-341
           path: recovered_raw
       - name: 패키지 설치
+        if: github.event_name != 'push'
         run: pip install requests gspread google-auth
       - name: 원본 보관·상세 거래·분석 실제 반영 검증
+        if: github.event_name != 'push'
         env:
           SELLMATE_CLIENT_ID: ${{ secrets.SELLMATE_CLIENT_ID }}
           SELLMATE_CLIENT_SECRET: ${{ secrets.SELLMATE_CLIENT_SECRET }}
@@ -51,7 +53,7 @@ jobs:
           SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
           PYTHONUNBUFFERED: '1'
         run: |
-          if [ "${{ github.event_name }}" = "push" ] || [ "${{ inputs.recover_2026 }}" = "true" ]; then
+          if [ "${{ inputs.recover_2026 }}" = "true" ]; then
             python -u report_detailed_raw.py --recover-2026
           else
             for attempt in 1 2; do
