@@ -389,34 +389,107 @@ def replace_refs(wb,old,new):
                      "includeFormulas":True,"matchCase":True,"searchByRegex":False,"matchEntireCell":False}})
     wb.batch_update({"requests":req})
 
+def link_digest(records):
+    h=hashlib.sha256()
+    for (r,c),(f,v) in sorted(records.items()):
+        h.update((json.dumps([r,c,f,normal(v)],ensure_ascii=False,separators=(",",":"))+"\n").encode("utf-8"))
+    return h.hexdigest()
+
+def chunk_records(ws,first,end):
+    form=read(ws,first,end,"A",colname(ws.col_count),"FORMULA")
+    old="'"+RAW+"'!"; new="'"+ANALYSIS+"'!"
+    found={}
+    for i,row in enumerate(form):
+        for j,f in enumerate(row):
+            if not isinstance(f,str) or not f.startswith("=") or not (old in f or new in f):
+                continue
+            base=f.replace(new,old)
+            cols=re.findall(r"'"+re.escape(RAW)+r"'!\$?([A-Z]+):\$?[A-Z]+",base)
+            if not cols or not re.search(r"SUMIFS\s*\(",base,re.I) or not set(cols)<={"A","D","G","I","K","L","N"}:
+                raise RuntimeError("미확인 분석수식 기준 발견; 기존 RAW 보존")
+            found[(first+i,j+1)]=f
+    if not found:return {}
+    values=read(ws,first,end,"A",colname(ws.col_count))
+    return {k:(f,normal(values[k[0]-first][k[1]-1]) if k[0]-first<len(values) and k[1]-1<len(values[k[0]-first]) else "")
+            for k,f in found.items()}
+
+def write_formula_chunk(ws,first,end,expected,prior):
+    """Explicit formula-only update, with read-before-retry after ambiguous writes."""
+    def current():
+        f=read(ws,first,end,"A",colname(ws.col_count),"FORMULA")
+        return {k:f[k[0]-first][k[1]-1] if k[0]-first<len(f) and k[1]-1<len(f[k[0]-first]) else "" for k in expected}
+    for attempt in range(3):
+        actual=current()
+        if all(actual[k]==v for k,v in expected.items()):return
+        if any(actual[k] not in (prior[k],expected[k]) for k in expected):
+            raise RuntimeError("분석 수식이 작업 중 변경됨; 덮어쓰기 중단")
+        data=[]; byrow=collections.defaultdict(list)
+        for (r,c),f in sorted(expected.items()):
+            if actual[(r,c)]!=f:byrow[r].append((c,f))
+        title="'"+ws.title.replace("'","''")+"'!"
+        for r,pairs in byrow.items():
+            start=last=None; v=[]
+            for c,f in pairs:
+                if last is not None and c!=last+1:
+                    data.append({"range":f"{title}{colname(start)}{r}:{colname(last)}{r}","values":[v]})
+                    start=None;v=[]
+                if start is None:start=c
+                last=c;v.append(f)
+            if v:data.append({"range":f"{title}{colname(start)}{r}:{colname(last)}{r}","values":[v]})
+        try:
+            ws.spreadsheet.values_batch_update({"valueInputOption":"USER_ENTERED","data":data})
+        except Exception as exc:
+            print("LINK_WRITE_UNCERTAIN",ws.title,first,end,type(exc).__name__,flush=True)
+        actual=current()
+        if all(actual[k]==v for k,v in expected.items()):return
+        time.sleep(3*(attempt+1))
+    raise RuntimeError("분석수식 부분 쓰기 검증 실패; 기존 상세 RAW 유지")
+
 def verify_link(wb):
-    before=formula_cells(wb,"'"+RAW+"'!")
-    prior=formula_cells(wb,"'"+ANALYSIS+"'!")
-    if prior and before:raise RuntimeError("부분 연결 상태; 원본 보존 필요")
-    if prior and not before:
-        # A previous process may have stopped after swapping. Reconstruct
-        # a baseline by temporarily restoring original references; raw still exists.
-        replace_refs(wb,ANALYSIS,RAW)
-        time.sleep(3)
-        before=formula_cells(wb,"'"+RAW+"'!")
-    if len(before)<73000:raise RuntimeError("분석 연결 대상 수식 수 불일치")
-    try:
-        replace_refs(wb,RAW,ANALYSIS)
-        for attempt in range(3):
-            time.sleep(5*(attempt+1))
-            after=formula_cells(wb,"'"+ANALYSIS+"'!")
-            diffs=0
-            if before.keys()!=after.keys():
-                diffs=len(before.keys()^after.keys()) or 1
-            else:
-                diffs=sum(f.replace("'"+RAW+"'!","'"+ANALYSIS+"'!")!=after[k][0] or
-                          not value_equal(v,after[k][1]) for k,(f,v) in before.items())
-            print("ANALYSIS_READBACK",len(before),len(after),"mismatches",diffs,flush=True)
-            if diffs==0:return len(before)
-        raise RuntimeError("분석값 검증 실패; 기존 수식으로 복원")
-    except Exception:
-        replace_refs(wb,ANALYSIS,RAW)
-        raise
+    check=ensure_aux(wb,"RAW분석검증",["검증구간","수식수","검증SHA256","상태","검증시각"])
+    checkpoints={r[0]:r for r in check.get_all_values()[1:] if len(r)>=4}
+    count=0
+    old="'"+RAW+"'!";new="'"+ANALYSIS+"'!"
+    for title in DEPENDENTS:
+        ws=wb.worksheet(title)
+        step=max(1,3000//ws.col_count)
+        for first in range(1,ws.row_count+1,step):
+            end=min(ws.row_count,first+step-1)
+            rec=chunk_records(ws,first,end)
+            if not rec:continue
+            key=f"{title}:{first}-{end}"
+            old_form={k:f.replace(new,old) for k,(f,v) in rec.items()}
+            new_form={k:f.replace(old,new) for k,f in old_form.items()}
+            cp=checkpoints.get(key)
+            if cp and cp[3]=="VERIFIED" and cp[2]==link_digest(rec) and all(rec[k][0]==v for k,v in new_form.items()):
+                count+=len(rec);continue
+            if any(rec[k][0]!=old_form[k] for k in rec):
+                write_formula_chunk(ws,first,end,old_form,{k:v[0] for k,v in rec.items()})
+                rec=chunk_records(ws,first,end)
+                if rec.keys()!=old_form.keys() or any(rec[k][0]!=v for k,v in old_form.items()):
+                    raise RuntimeError("이전 수식 복원 확인 실패")
+            baseline=rec
+            try:
+                write_formula_chunk(ws,first,end,new_form,old_form)
+                for attempt in range(4):
+                    after=chunk_records(ws,first,end)
+                    ok=after.keys()==baseline.keys() and all(after[k][0]==new_form[k] and value_equal(baseline[k][1],after[k][1]) for k in baseline)
+                    if ok:break
+                    time.sleep(4*(attempt+1))
+                else:
+                    mismatch=sum(k not in after or not value_equal(baseline[k][1],after[k][1]) or after[k][0]!=new_form[k] for k in baseline)
+                    print("LINK_MISMATCH",title,first,end,mismatch,flush=True)
+                    raise RuntimeError("분석값 검증 불일치")
+            except Exception:
+                try:write_formula_chunk(ws,first,end,old_form,new_form)
+                except Exception as e:print("BLOCK_ROLLBACK_PENDING",title,first,end,type(e).__name__,flush=True)
+                raise
+            upsert_aux(check,[key,len(baseline),link_digest(after),"VERIFIED",now()])
+            count+=len(baseline)
+            print("ANALYSIS_CHUNK_VERIFIED",title,first,end,len(baseline),"total",count,flush=True)
+    if count<73000:raise RuntimeError("분석 연결 대상 수식 수 불일치")
+    print("ANALYSIS_READBACK",count,count,"mismatches",0,flush=True)
+    return count
 
 def build_history(wb,source,archive,artifact,sync):
     old_api=detailed(read_artifact(artifact,CHECK_DATE,sync),CHECK_DATE)
@@ -438,10 +511,15 @@ def build_history(wb,source,archive,artifact,sync):
         if read_day(analysis,min(existing)) and max(existing)>RECOVERY_DATE:
             raise RuntimeError("2027 분석 데이터가 이미 저장됨; 덮어쓰기 금지")
         # Initial recovery replays are safe only while source still has 2026 data.
-    update_rows(analysis,2,history)
-    if analysis.row_count>len(history)+1:analysis.resize(rows=len(history)+1,cols=14)
-    actual=[r for _,part in chunks(analysis,2,len(history)+1) for r in part]
-    if actual!=history:raise RuntimeError("분석용 집계 읽기 검증 실패")
+    existing_bounds,existing_last=index(analysis)
+    actual=[r for _,part in chunks(analysis,2,existing_last) for r in part]
+    if actual!=history:
+        if actual!=history[:len(actual)]:
+            raise RuntimeError("기존 분석 집계와 검증된 원본 불일치; 덮어쓰기 금지")
+        update_rows(analysis,2+len(actual),history[len(actual):])
+        if analysis.row_count>len(history)+1:analysis.resize(rows=len(history)+1,cols=14)
+        actual=[r for _,part in chunks(analysis,2,len(history)+1) for r in part]
+        if actual!=history:raise RuntimeError("분석용 집계 읽기 검증 실패")
     print("SUMMARY_VERIFIED",len(history),flush=True)
     n=verify_link(wb)
     manifest=ensure_aux(wb,MANIFEST,MANIFEST_HEADER)
