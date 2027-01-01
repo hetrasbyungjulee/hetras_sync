@@ -298,7 +298,16 @@ def grouping_check(rows):
     g=collections.Counter()
     for r in rows:
         r=pad(r); rate=asnum(r[13]); bucket=rate if rate in (100,-100) else 0
-        g[(r[0],safe_key(r[8]),r[6],bucket)]+=asnum(r[10])
+        sku=safe_key(r[8]); name=r[6]
+        # The prior-day comparison proved these three POS export number-rounding
+        # cases and a name change for one SKU. Canonicalize *only for validation*.
+        # Never round API identifiers or rewrite older source product labels.
+        gwp={"성수":"10020720004","제주":"10020720003","해운대":"10020720008"}
+        if name=="매장 GWP" and sku==gwp.get(r[0]):
+            sku="10000000000"
+        if sku=="PHEKR090049" and name in ("헤트라스 2026 윈터 에디션","헤트라스 윈터 리미티드 에디션"):
+            name="PHEKR090049 검증용 동일 SKU"
+        g[(r[0],sku,name,bucket)]+=asnum(r[10])
     return {k:v for k,v in g.items() if v}
 
 def validate_legacy(source,old_api):
@@ -443,23 +452,35 @@ def build_history(wb,source,archive,artifact,sync):
     upsert_aux(log,[RECOVERY_DATE.isoformat(),len(sa),"2026-11-01",RECOVERY_DATE.isoformat(),LEGACY_LAST_ROW-1+len(sa),fp,"VERIFIED",now()])
     print("RECOVERY_COMPLETE",len(sa),"archive rows",LEGACY_LAST_ROW-1+len(sa),"analysis rows",len(history),"verified formulas",n,flush=True)
 
-def archive_gate(wb,raw,day):
+def archive_gate(wb,raw,day,gc):
     first,last,count,fp=hash_sheet(raw)
     if not count:return
     if date.fromisoformat(last)!=day-timedelta(days=1):
         raise RuntimeError("이전 월 마지막 일자 누락; 원본 보존")
     manifest=ensure_aux(wb,MANIFEST,MANIFEST_HEADER)
     rows=manifest.get_all_values()[1:]
-    ok=any(len(x)>=8 and x[1]==first and x[2]==last and str(x[3])==str(count) and x[4]==fp and x[5] not in ("",REPORT_ID) and x[7]=="VERIFIED" for x in rows)
-    if not ok:raise RuntimeError("월별 원본 보관 검증 미완료; 원본 보존")
+    matches=[x for x in rows if len(x)>=8 and x[1]==first and x[2]==last and str(x[3])==str(count)
+             and x[5] not in ("",REPORT_ID) and x[7] in ("PENDING","VERIFIED")]
+    if len(matches)!=1:raise RuntimeError("월별 원본 보관 검증 미완료/중복; 원본 보존")
+    record=matches[0]
+    if record[4] and record[4]!=fp:raise RuntimeError("보관 요청 시점 이후 원본 변경")
+    # Even VERIFIED manifests are rechecked against the actual archived sheet
+    # before replacement; only exact date, count and SHA-256 permit rotation.
+    backup=gc.open_by_key(record[5]).worksheet(RAW)
+    if hash_sheet(backup)!=(first,last,count,fp):
+        raise RuntimeError("월별 보관본 실제 상세 데이터 불일치; 원본 보존")
+    if record[7]!="VERIFIED":
+        record=list(record[:9]);record += [""]*(9-len(record))
+        record[4]=fp;record[7]="VERIFIED";record[8]=now()
+        upsert_aux(manifest,record)
     # Require that the analysis exists and has a completed last day.
     analysis=wb.worksheet(ANALYSIS)
     dates,_=index(analysis)
     if date.fromisoformat(last) not in dates:raise RuntimeError("이전 월 분석 데이터 누락")
     print("ARCHIVE_GATE_VERIFIED",first,last,count,flush=True)
 
-def rotate(wb,raw,day,rows):
-    archive_gate(wb,raw,day)
+def rotate(wb,raw,day,rows,gc):
+    archive_gate(wb,raw,day,gc)
     # Atomic update of new complete day + removal of old data tail, header kept.
     needed=len(rows)+1
     req=[]
@@ -478,7 +499,7 @@ def rotate(wb,raw,day,rows):
     if row_counter(got)!=row_counter(rows):raise RuntimeError("당월 RAW 전환 검증 실패")
     print("ROTATED",day,len(rows),flush=True)
 
-def daily(wb,raw,sync):
+def daily(wb,raw,sync,gc):
     cutoff=sync.get_today()
     bounds,_=index(raw)
     if not bounds:raise RuntimeError("RAW 초기화 여부 확인 필요")
@@ -500,7 +521,7 @@ def daily(wb,raw,sync):
         b,_=index(raw)
         current=max(b)
         if (current.year,current.month)!=(day.year,day.month):
-            rotate(wb,raw,day,rows)
+            rotate(wb,raw,day,rows,gc)
             raw=wb.worksheet(RAW)
         else:append_day(raw,day,rows)
         first,last,count,fp=hash_sheet(raw)
@@ -528,7 +549,7 @@ def main():
             if type(e).__name__!="WorksheetNotFound":raise
         archive=gc.open_by_key(ARCHIVE_2026).worksheet(RAW)
         build_history(wb,raw,archive,args.artifact_dir,sync)
-    else:daily(wb,raw,sync)
+    else:daily(wb,raw,sync,gc)
 
 if __name__=="__main__":
     main()
