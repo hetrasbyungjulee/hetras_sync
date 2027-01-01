@@ -38,6 +38,10 @@ class DetailTests(unittest.TestCase):
         with self.assertRaises(ValueError):s.detailed([],D)
     def test_unknown_store_fails_closed(self):
         with self.assertRaises(ValueError):s.detailed([order(store="미등록")],D)
+    def test_new_store_and_popup_labels_preserved(self):
+        for store in ("서촌","헤리트","팝업","서울역팝업"):
+            with self.subTest(store=store):
+                self.assertEqual(s.detailed([order(store=store)],D)[0][0],store)
     def test_aggregation_preserves_criteria_and_totals(self):
         data=s.detailed([order(idx=1),order(idx=2),order(idx=3,rate=100),order("return",qty=-1,idx=4,rate=100)],D)
         grouped=s.aggregate_day(data)
