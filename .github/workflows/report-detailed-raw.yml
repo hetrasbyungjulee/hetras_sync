@@ -64,4 +64,33 @@ jobs:
                       line=next((x for g in group for x in (g.get(kind) or []) if isinstance(x,dict)),None)
                       if line: print('LINE_SHAPE',kind,json.dumps(shape(line),ensure_ascii=False))
           print('STATUS_COUNTS',collections.Counter(str(o.get('status')) for o in orders))
+
+          files30=sorted(p for p in pathlib.Path('recovered_raw').rglob('*.json') if '2026-12-30_2026-12-30' in str(p))
+          agg=collections.defaultdict(collections.Counter)
+          for file in files30:
+              for o in sync.find_list_payload(json.loads(file.read_text())):
+                  terminal=o.get('terminal') or {}
+                  store=(o.get('store') or terminal.get('store') or {}).get('name','')
+                  isret=o.get('type')=='return'
+                  lines=o.get('returned_unit') if isret else o.get('ordered_unit')
+                  for l in lines or []:
+                      base=l.get('ordered_unit') or l
+                      qty=int(l.get('qty') or 0)
+                      signed=-abs(qty) if isret else qty
+                      price=int(base.get('unit_price') or 0)
+                      discount=int(base.get('discount_amount') or 0)
+                      extra=int(base.get('order_discount_amount_by_product') or 0)
+                      z=agg[store]
+                      z['n']+=1
+                      z['qty_api']+=qty
+                      z['qty_negret']+=signed
+                      z['gross']+=signed*price
+                      z['disc']+=discount
+                      z['disc_sign']+=(-abs(discount) if isret else discount)
+                      z['disc_qty']+=discount*abs(signed)
+                      z['disc_plus_extra']+=discount+extra
+                      z['disc_signed_extra']+=(-abs(discount+extra) if isret else discount+extra)
+                      z['ret_pos']+=int(isret and qty>0)
+                      z['zero_qty']+=int(qty==0)
+          print('API_DAY30_AGG',json.dumps(agg,ensure_ascii=False))
           PY
