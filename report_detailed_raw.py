@@ -310,7 +310,11 @@ def validate_legacy(source,old_api):
     print("LEGACY_COMPARE",len(old),"rows, store qty gross product-discount exact; barcode/product/discount-bin mismatches",mismatch,flush=True)
     # The original export may use different historical barcode representations;
     # require exact SKU quantity equivalence for the matched export schema.
-    if mismatch: raise RuntimeError("기존 SKU 집계와 신규 상세 변환 불일치")
+    if mismatch:
+        for key in sorted(a.keys()|b.keys(),key=str):
+            if a.get(key,0)!=b.get(key,0):
+                print("LEGACY_SKU_DIFF",json.dumps([key,a.get(key,0),b.get(key,0)],ensure_ascii=False),flush=True)
+        raise RuntimeError("기존 SKU 집계와 신규 상세 변환 불일치")
 
 def read_verify_old(source,archive):
     h=hashlib.sha256(); acc={}
