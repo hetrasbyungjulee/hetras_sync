@@ -5,6 +5,13 @@ on:
     # 한국시간 매일 00:00 = UTC 전날 15:00
     - cron: '0 15 * * *'
 
+  push:
+    branches: [main]
+    paths:
+      - 'sync.py'
+      - '.github/workflows/sellmate-sync.yml'
+      - 'test_order_sync.py'
+
   workflow_dispatch:
     inputs:
       force:
@@ -12,9 +19,14 @@ on:
         required: false
         default: 'false'
 
+concurrency:
+  group: hetras-order-site-sync
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
 
     steps:
       - name: 코드 가져오기
@@ -28,6 +40,9 @@ jobs:
       - name: 패키지 설치
         run: |
           pip install requests gspread google-auth
+
+      - name: 발주 동기화 안전성 검증
+        run: python -m unittest -v test_order_sync.py
 
       # ★ 어떤 sync.py가 실행되는지 확인
       - name: sync.py 버전 확인
@@ -52,9 +67,19 @@ jobs:
           SELLMATE_DOMAIN: ${{ secrets.SELLMATE_DOMAIN }}
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
           SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
-          FORCE_SYNC: ${{ github.event.inputs.force }}
+          FORCE_SYNC: ${{ github.event_name == 'push' && 'true' || github.event.inputs.force }}
+          SALES_ONLY: ${{ github.event_name == 'push' && 'true' || 'false' }}
+          SALES_RANGE_DAYS: ${{ github.event_name == 'push' && '7' || '14' }}
+          PYTHONUNBUFFERED: '1'
         run: |
-          python sync.py
+          for attempt in 1 2; do
+            if python -u sync.py; then exit 0; fi
+            if [ "$attempt" -eq 1 ]; then
+              echo '실패 후 저장된 거래를 재확인하여 안전하게 재시도합니다.'
+              sleep 60
+            fi
+          done
+          exit 1
 
       # ★★★ 동기화 성공/실패와 관계없이 Sellmate 원본 API 응답 보존
       - name: Sellmate 원본 API 응답 업로드
