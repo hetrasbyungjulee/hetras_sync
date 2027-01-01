@@ -1,6 +1,8 @@
 import os
 import json
 import time
+import random
+from zoneinfo import ZoneInfo
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -35,6 +37,15 @@ SALES_AVERAGE_DAYS = 7
 SALES_RANGE_DAYS = int(os.environ.get("SALES_RANGE_DAYS", "14"))
 SALES_HISTORY_START = os.environ.get("SALES_HISTORY_START_DATE", "2026-07-01")
 FORCE_SYNC = os.environ.get("FORCE_SYNC", "false").lower() == "true"
+SALES_ONLY = os.environ.get("SALES_ONLY", "false").lower() == "true"
+# Pin the completed Korean calendar date for the entire process.
+RUN_CUTOFF = datetime.now(ZoneInfo("Asia/Seoul")).date() - timedelta(days=1)
+SHEET_REQUEST_INTERVAL = 1.1
+SHEET_429_ATTEMPTS = 8
+_last_sheet_request = None
+_sheet_cache = None
+_checkpoint_ws = None
+_checkpoint_rows = None
 
 # API 원본 응답을 먼저 파일로 보존한 뒤, 저장된 원본을 다시 읽어 가공한다.
 RAW_API_DIR = os.environ.get("RAW_API_DIR", "raw_sellmate")
@@ -138,7 +149,7 @@ def parse_date(value: Any) -> Optional[date]:
 
 
 def get_today() -> date:
-    return datetime.now(timezone.utc).astimezone().date()
+    return RUN_CUTOFF
 
 
 def norm(value: Any) -> str:
@@ -298,6 +309,34 @@ def get_last_page(payload: Any, item_count: int) -> int:
 # Google Sheets
 # ============================================================
 
+def quota_safe_request(request, *args, **kwargs):
+    """Throttle all Sheets calls, retry only explicit rejected 429 requests.
+
+    A timeout or connection failure on an append is ambiguous, so do not
+    retry it in place. The next process reloads durable keys before replay.
+    """
+    global _last_sheet_request
+    for attempt in range(SHEET_429_ATTEMPTS):
+        if _last_sheet_request is not None:
+            wait = SHEET_REQUEST_INTERVAL - (time.monotonic() - _last_sheet_request)
+            if wait > 0:
+                time.sleep(wait)
+        _last_sheet_request = time.monotonic()
+        try:
+            return request(*args, **kwargs)
+        except gspread.exceptions.APIError as exc:
+            response = getattr(exc, "response", None)
+            if getattr(response, "status_code", None) != 429 or attempt == SHEET_429_ATTEMPTS - 1:
+                raise
+            delay = min(64, 2 ** attempt) + random.random()
+            try:
+                delay = max(delay, min(120, float(response.headers.get("Retry-After", 0))))
+            except (AttributeError, ValueError, TypeError):
+                pass
+            print(f"⏳ Google Sheets 429: {delay:.1f}초 후 재시도 ({attempt + 1}/{SHEET_429_ATTEMPTS - 1})")
+            time.sleep(delay)
+
+
 def get_google_client() -> gspread.Client:
     if not SPREADSHEET_ID:
         fail("SPREADSHEET_ID가 없습니다.")
@@ -315,11 +354,17 @@ def get_google_client() -> gspread.Client:
             "https://www.googleapis.com/auth/drive",
         ],
     )
-    return gspread.authorize(creds)
+    client = gspread.authorize(creds)
+    original = client.http_client.request
+    client.http_client.request = lambda *args, **kwargs: quota_safe_request(original, *args, **kwargs)
+    return client
 
 
 def open_sheet() -> gspread.Spreadsheet:
-    return get_google_client().open_by_key(SPREADSHEET_ID)
+    global _sheet_cache
+    if _sheet_cache is None:
+        _sheet_cache = get_google_client().open_by_key(SPREADSHEET_ID)
+    return _sheet_cache
 
 
 def ensure_worksheet(sh: gspread.Spreadsheet, title: str, rows: int, cols: int) -> gspread.Worksheet:
@@ -330,14 +375,13 @@ def ensure_worksheet(sh: gspread.Spreadsheet, title: str, rows: int, cols: int) 
 
 
 def ensure_header(ws: gspread.Worksheet, header: List[str]) -> None:
-    values = ws.get_all_values()
-    if not values:
+    old = ws.row_values(1)
+    if not old:
         ws.update([header], "A1")
         return
-    if values[0] == header:
+    if old == header:
         return
     # 기존 헤더에 필요한 컬럼이 있으면 순서를 보존하면서 누락 컬럼 추가.
-    old = values[0]
     merged = list(old)
     for col in header:
         if col not in merged:
@@ -556,6 +600,7 @@ def normalize_barcode(value: Any) -> str:
 def normalize_recent_sales_barcodes(
     ws: gspread.Worksheet,
     days: int = 14,
+    values: Optional[List[List[str]]] = None,
 ) -> int:
     """
     기존 매출데이터 최근 N일의 C열 바코드만 안전하게 P코드로 보정한다.
@@ -565,7 +610,8 @@ def normalize_recent_sales_barcodes(
         print("ℹ️ 코드매핑이 없어 최근 매출 바코드 보정을 건너뜁니다.")
         return 0
 
-    values = ws.get_all_values()
+    if values is None:
+        values = ws.get_all_values()
     if len(values) <= 1:
         return 0
 
@@ -604,7 +650,10 @@ def normalize_recent_sales_barcodes(
 
     # 한 번에 너무 많은 셀을 보내지 않도록 분할
     for i in range(0, len(cells), 5000):
-        ws.update_cells(cells[i:i+5000], value_input_option="RAW")
+        chunk = cells[i:i+5000]
+        ws.update_cells(chunk, value_input_option="RAW")
+        for cell in chunk:
+            values[cell.row - 1][cell.col - 1] = cell.value
 
     print(f"🔄 최근 {days}일 매출 88/구형코드 → P코드 {changed:,}행 보정 완료")
     return changed
@@ -1344,9 +1393,10 @@ def sale_key(sale: Dict[str, Any]) -> Tuple[str, ...]:
     )
 
 
-def load_existing_sale_keys(ws: gspread.Worksheet) -> set:
+def load_existing_sale_keys(ws: gspread.Worksheet, values: Optional[List[List[str]]] = None) -> set:
     print("🔎 기존 매출 데이터 확인 중...")
-    values = ws.get_all_values()
+    if values is None:
+        values = ws.get_all_values()
     if not values:
         print("  기존 매출 데이터: 0건")
         return set()
@@ -1362,7 +1412,7 @@ def load_existing_sale_keys(ws: gspread.Worksheet) -> set:
     }
     if not all(v in header for v in aliases.values()):
         print("  ⚠️ 기존 매출 헤더가 구형 구조이므로 중복 KEY를 완전하게 만들 수 없습니다.")
-        return set()
+        fail("기존 매출 헤더 불일치: 안전한 중복 검증 없이 추가 저장하지 않습니다.")
 
     idx = {k: header.index(v) for k, v in aliases.items()}
     keys = set()
@@ -1384,11 +1434,12 @@ def load_existing_sale_keys(ws: gspread.Worksheet) -> set:
 
 def append_sales_page(ws: gspread.Worksheet, sales: List[Dict[str, Any]], seen: set) -> int:
     new_rows = []
+    page_keys = set()
     for sale in sales:
         key = sale_key(sale)
-        if key in seen:
+        if key in seen or key in page_keys:
             continue
-        seen.add(key)
+        page_keys.add(key)
         new_rows.append([
             sale.get("date", ""),
             sale.get("store", ""),
@@ -1407,6 +1458,7 @@ def append_sales_page(ws: gspread.Worksheet, sales: List[Dict[str, Any]], seen: 
         return 0
 
     ws.append_rows(new_rows, value_input_option="RAW")
+    seen.update(page_keys)
     return len(new_rows)
 
 
@@ -1415,46 +1467,44 @@ def append_sales_page(ws: gspread.Worksheet, sales: List[Dict[str, Any]], seen: 
 # ============================================================
 
 def get_checkpoint_ws() -> gspread.Worksheet:
-    sh = open_sheet()
-    ws = ensure_worksheet(sh, CHECKPOINT_SHEET, 1000, len(CHECKPOINT_HEADER))
-    ensure_header(ws, CHECKPOINT_HEADER)
-    return ws
+    global _checkpoint_ws, _checkpoint_rows
+    if _checkpoint_ws is None:
+        sh = open_sheet()
+        ws = ensure_worksheet(sh, CHECKPOINT_SHEET, 1000, len(CHECKPOINT_HEADER))
+        ensure_header(ws, CHECKPOINT_HEADER)
+        rows = ws.get_all_values()
+        _checkpoint_rows = {
+            tuple(row[:3]): i for i, row in enumerate(rows[1:], start=2)
+            if len(row) >= 3
+        }
+        _checkpoint_ws = ws
+    return _checkpoint_ws
 
 
 def checkpoint_get(task_key: str, start_date: date, end_date: date) -> int:
-    ws = get_checkpoint_ws()
-    rows = ws.get_all_values()
-    if not rows:
-        return 1
-    for row in rows[1:]:
-        if len(row) < 6:
-            continue
-        if row[0] == task_key and row[1] == start_date.isoformat() and row[2] == end_date.isoformat():
-            try:
-                page = int(row[3])
-                if row[4] == "완료":
-                    return 1
-                return max(1, page)
-            except (ValueError, TypeError):
-                return 1
+    # API pagination can shift after late orders or cancels. On a new process
+    # replay this completed-date range from page 1, deduping durable sale keys.
+    # During an in-process 429 retry we stay on the exact same page.
+    get_checkpoint_ws()
     return 1
 
 
 def checkpoint_save(task_key: str, start_date: date, end_date: date, next_page: int, status: str) -> None:
     ws = get_checkpoint_ws()
-    rows = ws.get_all_values()
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    target = None
-    for i, row in enumerate(rows[1:], start=2):
-        if len(row) >= 3 and row[0] == task_key and row[1] == start_date.isoformat() and row[2] == end_date.isoformat():
-            target = i
-            break
-
-    new_row = [task_key, start_date.isoformat(), end_date.isoformat(), next_page, status, now]
-    if target:
+    key = (task_key, start_date.isoformat(), end_date.isoformat())
+    new_row = [*key, next_page, status, datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M:%S")]
+    target = _checkpoint_rows.get(key)
+    if target is not None:
         ws.update([new_row], f"A{target}:F{target}")
     else:
-        ws.append_row(new_row, value_input_option="RAW")
+        result = ws.append_row(new_row, value_input_option="RAW")
+        # Use the server's actual row, not an assumed last row.
+        updated = result.get("updates", {}).get("updatedRange", "")
+        import re
+        match = re.search(r"!\$?A\$?(\d+):", updated)
+        if not match:
+            fail("체크포인트 추가 위치 확인 실패: 다음 실행에서 다시 읽습니다.")
+        _checkpoint_rows[key] = int(match.group(1))
 
 
 # ============================================================
@@ -1521,12 +1571,13 @@ def sync_sales(session: requests.Session, sales_ws: gspread.Worksheet, existing_
         print(f"🆕 최초 전체 이력 수집: {first_start} ~ {today}")
 
     seen = set(existing_keys)
+    known_dates = {key[0] for key in existing_keys}
     current = first_start
     total_new = 0
 
     while current <= today:
-        end = min(current + timedelta(days=SALES_RANGE_DAYS - 1), today)
-        task_key = f"sales_v2:{SELLMATE_DOMAIN}"
+        end = current
+        task_key = f"sales_v3:{SELLMATE_DOMAIN}"
         page = checkpoint_get(task_key, current, end)
         checkpoint_save(task_key, current, end, page, "진행중")
 
@@ -1539,6 +1590,8 @@ def sync_sales(session: requests.Session, sales_ws: gspread.Worksheet, existing_
         while True:
             orders, last_page = get_sales_page(session, page, current, end)
             if not orders:
+                if page == 1 and current.isoformat() in known_dates:
+                    fail(f"기존 거래일 {current}의 API 응답이 비었습니다. 판매속도 갱신을 중단합니다.")
                 checkpoint_save(task_key, current, end, 1, "완료")
                 break
 
@@ -1565,6 +1618,8 @@ def sync_sales(session: requests.Session, sales_ws: gspread.Worksheet, existing_
                                 detail_converted += len(converted)
                                 break
 
+                if any(sale.get("date") != current.isoformat() for sale in converted):
+                    fail(f"조회일 {current} 외 거래가 응답에 포함되어 중단합니다.")
                 sales.extend(converted)
 
                 # 최초 실패 샘플은 한 번만 출력한다.
@@ -1614,22 +1669,19 @@ def calculate_7day_velocity() -> None:
     try:
         sales_ws = sh.worksheet(SALES_SHEET)
     except gspread.WorksheetNotFound:
-        print("⚠️ 매출데이터 시트가 없어 판매속도 계산을 건너뜁니다.")
-        return
+        fail("매출데이터 시트가 없어 판매속도를 갱신할 수 없습니다.")
 
     ws = ensure_worksheet(sh, VELOCITY_SHEET, 10000, len(VELOCITY_HEADER))
     ensure_header(ws, VELOCITY_HEADER)
 
     values = sales_ws.get_all_values()
     if len(values) <= 1:
-        print("⚠️ 매출 데이터가 없어 판매속도 계산을 건너뜁니다.")
-        return
+        fail("매출 데이터가 없어 판매속도를 갱신할 수 없습니다.")
 
     header = values[0]
     required = ["날짜", "매장", "바코드", "상품명", "옵션명", "판매수량", "판매구분"]
     if not all(x in header for x in required):
-        print("⚠️ 판매속도 계산에 필요한 헤더가 없습니다.")
-        return
+        fail("판매속도 계산에 필요한 헤더가 없습니다.")
 
     idx = {x: header.index(x) for x in required}
     today = get_today()
@@ -1679,15 +1731,20 @@ def calculate_7day_velocity() -> None:
             SALES_AVERAGE_DAYS,
         ])
 
-    ws.clear()
-    ws.update(output[:1], "A1")
-    for offset in range(1, len(output), 5000):
-        chunk = output[offset:offset + 5000]
-        start_row = offset + 1
-        end_row = start_row + len(chunk) - 1
-        ws.update(chunk, f"A{start_row}:I{end_row}")
-
-    print(f"📈 판매속도 {len(output) - 1:,}개 상품 계산 완료")
+    if len(output) <= 1:
+        fail("판매속도 집계가 비어 있습니다. 기존 결과를 보존합니다.")
+    old_rows = ws.get("A:I")
+    # One atomic values update, including blanks for any old trailing rows.
+    # No clear-before-write gap for the site.
+    row_count = max(len(old_rows), len(output))
+    payload = output + [[""] * len(VELOCITY_HEADER) for _ in range(row_count - len(output))]
+    ws.update(payload, f"A1:I{row_count}", value_input_option="RAW")
+    actual = ws.get(f"A1:I{row_count}", value_render_option="UNFORMATTED_VALUE")
+    while actual and not any(str(cell).strip() for cell in actual[-1]):
+        actual.pop()
+    if list(actual) != output:
+        fail("판매속도 실제 시트 검증 불일치: 완료 처리하지 않습니다.")
+    print(f"📈 판매속도 {len(output) - 1:,}개 상품 계산 및 시트 검증 완료: {today}")
 
 
 # ============================================================
@@ -1741,7 +1798,7 @@ def main() -> None:
     session = issue_external_token()
     store_map = get_store_list(session)
 
-    stock_ok = sync_stock(session, store_map)
+    stock_ok = False if SALES_ONLY else sync_stock(session, store_map)
     if not stock_ok:
         print("⚠️ 재고 동기화는 건너뜁니다. 매출 동기화는 계속 진행합니다.")
 
@@ -1750,9 +1807,10 @@ def main() -> None:
     ensure_header(sales_ws, SALES_HEADER)
 
     # 기존 최근 14일 데이터도 먼저 P코드로 보정
-    normalize_recent_sales_barcodes(sales_ws, SALES_RANGE_DAYS)
-
-    existing_keys = load_existing_sale_keys(sales_ws)
+    raw_values = sales_ws.get_all_values()
+    normalize_recent_sales_barcodes(sales_ws, SALES_RANGE_DAYS, raw_values)
+    existing_keys = load_existing_sale_keys(sales_ws, raw_values)
+    del raw_values
 
     sales_ok = False
     try:
