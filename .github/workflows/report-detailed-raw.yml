@@ -1,0 +1,67 @@
+name: 오프라인 상세 RAW 사전 검증
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/report-detailed-raw.yml'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: hetras-report-detailed-raw
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53077385514
+          name: sellmate-raw-341
+          path: recovered_raw
+      - run: pip install requests gspread google-auth
+      - name: 상세 매출 스키마 및 권한 사전 검증
+        env:
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+        run: |
+          python - <<'PY'
+          import json, pathlib, collections, os
+          import sync
+          creds=json.loads(os.environ['GOOGLE_CREDENTIALS'])
+          print('SERVICE_EMAIL',creds.get('client_email'))
+          gc=sync.get_google_client()
+          for label,id in [('REPORT','1rrcix9IXg865cEQa5p-Q9awOnE1TvlbKM0H7eUSt_MI'),('ARCHIVE','1VGwMctR406rWAsZpqS1OKXWjdJkcvLchFraoOkUlAuY')]:
+              try:
+                  wb=gc.open_by_key(id)
+                  ws=wb.worksheet('매출_raw')
+                  print('ACCESS',label,'OK',ws.row_count,ws.col_count,ws.row_values(1))
+              except Exception as e:
+                  print('ACCESS',label,type(e).__name__)
+          files=sorted(p for p in pathlib.Path('recovered_raw').rglob('*.json') if '2026-12-31_2026-12-31' in str(p))
+          print('FILES',len(files))
+          orders=[]
+          for path in files:
+              orders.extend(sync.find_list_payload(json.loads(path.read_text())))
+          print('ORDERS',len(orders))
+          def shape(o,depth=0):
+              if not isinstance(o,dict): return type(o).__name__
+              return {k: (shape(v,depth+1) if depth<3 and isinstance(v,dict) else [shape(v[0],depth+1)] if depth<2 and isinstance(v,list) and v else type(v).__name__) for k,v in o.items()}
+          for typ in sorted({str(o.get('type')) for o in orders}):
+              group=[o for o in orders if str(o.get('type'))==typ]
+              print('TYPE',typ,'count',len(group))
+              if group:
+                  o=group[0]
+                  print('ORDER_SHAPE',json.dumps(shape(o),ensure_ascii=False))
+                  for kind in ['ordered_unit','returned_unit']:
+                      line=next((x for g in group for x in (g.get(kind) or []) if isinstance(x,dict)),None)
+                      if line: print('LINE_SHAPE',kind,json.dumps(shape(line),ensure_ascii=False))
+          print('STATUS_COUNTS',collections.Counter(str(o.get('status')) for o in orders))
+          PY
