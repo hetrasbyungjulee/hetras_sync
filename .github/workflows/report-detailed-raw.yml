@@ -1,9 +1,19 @@
-name: 오프라인 상세 RAW 사전 검증
+name: 오프라인 매출 상세 RAW·월별 보관 동기화
 on:
+  schedule:
+    # 매일 한국시간 01:10, 전일 완료된 매출만 수집
+    - cron: '10 16 * * *'
   workflow_dispatch:
+    inputs:
+      recover_2026:
+        description: '2026년 12/31 누락분 및 최초 분석 연결 복구'
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
+      - 'report_detailed_raw.py'
+      - 'test_report_detailed_raw.py'
       - '.github/workflows/report-detailed-raw.yml'
 permissions:
   contents: read
@@ -12,85 +22,41 @@ concurrency:
   group: hetras-report-detailed-raw
   cancel-in-progress: false
 jobs:
-  inspect:
+  sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - uses: actions/download-artifact@v4
+      - name: 상세 RAW 중복·반품·집계 검증
+        run: python -m unittest -v test_report_detailed_raw.py
+      - name: 12/31 보존된 API 원본 다운로드
+        if: github.event_name == 'push' || inputs.recover_2026 == true
+        uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
           run-id: 53077385514
           name: sellmate-raw-341
           path: recovered_raw
-      - run: pip install requests gspread google-auth
-      - name: 상세 매출 스키마 및 권한 사전 검증
+      - name: 패키지 설치
+        run: pip install requests gspread google-auth
+      - name: 원본 보관·상세 거래·분석 실제 반영 검증
         env:
+          SELLMATE_CLIENT_ID: ${{ secrets.SELLMATE_CLIENT_ID }}
+          SELLMATE_CLIENT_SECRET: ${{ secrets.SELLMATE_CLIENT_SECRET }}
+          SELLMATE_DOMAIN: ${{ secrets.SELLMATE_DOMAIN }}
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
           SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+          PYTHONUNBUFFERED: '1'
         run: |
-          python - <<'PY'
-          import json, pathlib, collections, os
-          import sync
-          creds=json.loads(os.environ['GOOGLE_CREDENTIALS'])
-          print('SERVICE_EMAIL',creds.get('client_email'))
-          gc=sync.get_google_client()
-          for label,id in [('REPORT','1rrcix9IXg865cEQa5p-Q9awOnE1TvlbKM0H7eUSt_MI'),('ARCHIVE','1VGwMctR406rWAsZpqS1OKXWjdJkcvLchFraoOkUlAuY')]:
-              try:
-                  wb=gc.open_by_key(id)
-                  ws=wb.worksheet('매출_raw')
-                  print('ACCESS',label,'OK',ws.row_count,ws.col_count,ws.row_values(1))
-              except Exception as e:
-                  print('ACCESS',label,type(e).__name__)
-          files=sorted(p for p in pathlib.Path('recovered_raw').rglob('*.json') if '2026-12-31_2026-12-31' in str(p))
-          print('FILES',len(files))
-          orders=[]
-          for path in files:
-              orders.extend(sync.find_list_payload(json.loads(path.read_text())))
-          print('ORDERS',len(orders))
-          def shape(o,depth=0):
-              if not isinstance(o,dict): return type(o).__name__
-              return {k: (shape(v,depth+1) if depth<3 and isinstance(v,dict) else [shape(v[0],depth+1)] if depth<2 and isinstance(v,list) and v else type(v).__name__) for k,v in o.items()}
-          for typ in sorted({str(o.get('type')) for o in orders}):
-              group=[o for o in orders if str(o.get('type'))==typ]
-              print('TYPE',typ,'count',len(group))
-              if group:
-                  o=group[0]
-                  print('ORDER_SHAPE',json.dumps(shape(o),ensure_ascii=False))
-                  for kind in ['ordered_unit','returned_unit']:
-                      line=next((x for g in group for x in (g.get(kind) or []) if isinstance(x,dict)),None)
-                      if line: print('LINE_SHAPE',kind,json.dumps(shape(line),ensure_ascii=False))
-          print('STATUS_COUNTS',collections.Counter(str(o.get('status')) for o in orders))
-
-          files30=sorted(p for p in pathlib.Path('recovered_raw').rglob('*.json') if '2026-12-30_2026-12-30' in str(p))
-          agg=collections.defaultdict(collections.Counter)
-          for file in files30:
-              for o in sync.find_list_payload(json.loads(file.read_text())):
-                  terminal=o.get('terminal') or {}
-                  store=(o.get('store') or terminal.get('store') or {}).get('name','')
-                  isret=o.get('type')=='return'
-                  lines=o.get('returned_unit') if isret else o.get('ordered_unit')
-                  for l in lines or []:
-                      base=l.get('ordered_unit') or l
-                      qty=int(l.get('qty') or 0)
-                      signed=-abs(qty) if isret else qty
-                      price=int(base.get('unit_price') or 0)
-                      discount=int(base.get('discount_amount') or 0)
-                      extra=int(base.get('order_discount_amount_by_product') or 0)
-                      z=agg[store]
-                      z['n']+=1
-                      z['qty_api']+=qty
-                      z['qty_negret']+=signed
-                      z['gross']+=signed*price
-                      z['disc']+=discount
-                      z['disc_sign']+=(-abs(discount) if isret else discount)
-                      z['disc_qty']+=discount*abs(signed)
-                      z['disc_plus_extra']+=discount+extra
-                      z['disc_signed_extra']+=(-abs(discount+extra) if isret else discount+extra)
-                      z['ret_pos']+=int(isret and qty>0)
-                      z['zero_qty']+=int(qty==0)
-          print('API_DAY30_AGG',json.dumps(agg,ensure_ascii=False))
-          PY
+          if [ "${{ github.event_name }}" = "push" ] || [ "${{ inputs.recover_2026 }}" = "true" ]; then
+            python -u report_detailed_raw.py --recover-2026
+          else
+            for attempt in 1 2; do
+              if python -u report_detailed_raw.py; then exit 0; fi
+              if [ "$attempt" -lt 2 ]; then sleep 60; fi
+            done
+            exit 1
+          fi
